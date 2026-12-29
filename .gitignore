@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.exe
+*.log
+plan.json
+login.dat
+login.tmp
+history.sqlite3*
+.env
+.env.*
+.xmu_booking.json
+xmum-room-booking-main/
