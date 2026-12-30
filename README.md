@@ -37,6 +37,4 @@ python -m pip install pyinstaller
 python -m PyInstaller --onefile --windowed --name XMUMDailyBooking --add-data 'rooms.json;.' simple_gui_booking.py
 ```
 
-The standalone Windows build is written to `dist\XMUMDailyBooking.exe`.
-
-Room-type and time-priority ideas were informed by [ViryaZheng/xmum-room-booking](https://github.com/ViryaZheng/xmum-room-booking).
+The standalone Windows build is written to `dist\XMUMDailyBooking.exe`
