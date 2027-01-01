@@ -1,40 +1,264 @@
-# XMUM Daily Booking
+# XMUM 图书馆每日预约助手 · 3.8
 
-A Windows desktop scheduler for XMUM library rooms. Sign in through the university portal, check availability without submitting, and schedule a preferred room or room type with an optional fallback time slot.
+一个面向厦门大学马来西亚分校（XMUM）图书馆座位的**每日自动预约**工具：到点自动提交、可单条也可同一天并行抢多个房间/时段，失败后按你设定的备选规则兜底重试，力求“一定订到”。
 
-![XMUM Daily Booking on Windows, showing an example plan and a read-only availability check](docs/windows-desktop.png)
+> 唯一的写请求是提交预约那一次 POST；其余都是只读检查。程序在你点“启动”前不联网。
 
-*Windows interface with sample settings and a simulated activity log. The application interface is in Simplified Chinese.*
+---
 
-## Run on Windows
+## 目录
 
-Use Windows 10 or 11 (x64), Python 3.12 with Tk, and Microsoft Edge. From the repository root, run:
+- [XMUM 图书馆每日预约助手 · 3.8](#xmum-图书馆每日预约助手--38)
+  - [目录](#目录)
+  - [核心特性](#核心特性)
+  - [3.8 变更摘要](#38-变更摘要)
+  - [快速开始](#快速开始)
+  - [界面说明](#界面说明)
+  - [单条预约](#单条预约)
+  - [并行预约](#并行预约)
+  - [失败兜底（级联）](#失败兜底级联)
+  - [配置方案与 CSV](#配置方案与-csv)
+  - [存储机制与路径自定义](#存储机制与路径自定义)
+  - [预约规则与防重](#预约规则与防重)
+  - [性能设计：为什么请求够快](#性能设计为什么请求够快)
+  - [文件清单](#文件清单)
+  - [运行与构建](#运行与构建)
+  - [测试](#测试)
+  - [排错 FAQ](#排错-faq)
+  - [免责声明](#免责声明)
 
-```powershell
-python -m pip install -r requirements.txt
+---
+
+## 核心特性
+
+- **定时到点直订**：设定每日触发时间，到点自动提交首选房间/时段（“定时到点直订首选”默认勾选）。
+- **同一日期并行预订**：可对同一天并发提交多条不同房间/时段的任务，抢占空位。
+- **失败兜底（级联）**：主任务没订到时，按“备选房间 → 遍历其余时段 → 搜索顺序”串行重试，规则与单条失败一致。
+- **命名配置方案**：把一组并行任务存成方案，可保存/载入/删除，并自动同步成可编辑的 CSV。
+- **纯显式存储**：打开窗口不再偷偷读历史覆盖你的输入；只有你点按钮才读/写。
+- **存储位置可自定义**：默认存在程序旁，可一键改到任意目录，并可“打开配置文件夹”。
+- **登录会话本地加密**：用 Windows DPAPI 加密保存 Cookie，仅当前 Windows 账户可解密。
+- **只提交一次的设计约束**：单条模式严格“每账户每目标日仅一次 POST”，杜绝重复提交。
+
+---
+
+## 3.8 变更摘要
+
+相对早期版本，3.8 是一次大改，重点在“并行 + 兜底 + 可配置”：
+
+- **同一天并行**：去重/防重键由 `(账号, 日期)` 升级为 `(账号, 日期, 房间, 时段)`，允许同日多任务；旧 attempts 表自动迁移且保留历史。
+- **失败兜底级联**：并行任务主目标落空后，按备选规则串行换房换时段重试（带数量与时长上限）。
+- **命名配置方案 + CSV**：`parallel_profiles.json` 存方案，导出/导入 `parallel_profiles.csv`（UTF-8 BOM，Excel 友好），保存时自动同步 CSV。
+- **纯显式存储**：移除“打开即自动载入上次使用/parallel.json”的隐式行为；启动也不再自动写历史。
+- **可自定义存储路径**：`data_path.txt` 指针机制 + “配置文件夹”菜单（打开 / 更改 / 恢复默认）。
+- **下拉框显示修复**：修复 Windows readonly Combobox 取消选择后显示为空的 bug。
+- **界面强化**：并行启动按钮上移并做成醒目大按钮；主界面“并行预约…”改为强调色，与主按钮并列。
+- **默认勾选“定时到点直订首选”**。
+- **为速度移除实时状态**：状态窗口改为“只显示配置”，提交热路径零状态写入。
+- 版本 3.7 → 3.8。
+
+---
+
+## 快速开始
+
+1. **登录**：点“浏览器登录”扫码/登录，或“登录选项 → 手动导入 Cookie”（F12 → 网络 → 复制 `library-space-booking` 请求的 Cookie，无需 `_token`）。会话用 DPAPI 加密存在本地。
+2. **选目标**：房间/类型、首选时段、（可选）备选时段、预约哪一天、每日触发时间。
+3. **启动**：点“启动每日预约”（单条），或“并行预约…”配置多条同日任务后启动。
+4. **核对**：程序显示成功 ≠ 学校最终确认，务必到“我的预约”核实。
+
+---
+
+## 界面说明
+
+主窗口界面（3.8）：
+
+![软件界面 · 主窗口](docs/windows-desktop.png)
+
+主窗口顶部：标题、运行状态、时钟。中部：字段选择区 + 计划预览。下部：备选/遍历/搜索顺序等选项、登录区、按钮行、运行记录。
+
+**按钮行**（关键入口）：
+
+| 按钮 | 作用 |
+|---|---|
+| 启动每日预约 | 单条模式主入口（绿色 Primary） |
+| 并行预约… | 打开并行面板（深绿强调 Accent，与主按钮并列） |
+| 立即预约 | 立即触发一次 |
+| 停止 | 中断运行中的任务 |
+| 仅检查，不提交 | 只读演练，不发写请求 |
+| 验证续期 65 分钟 | 检查会话续期逻辑 |
+| 保存设置 | 保存当前配置为 plan.json |
+| 预约配置 | 查看当前进行中的预订**配置**（非实时进度） |
+| 配置文件夹 ▾ | 打开 / 更改 / 恢复默认 存储位置 |
+| 使用说明 | 帮助 |
+
+---
+
+## 单条预约
+
+适合只订一个目标。设置房间、时段、日期、触发时间后点“启动每日预约”。
+
+- **定时到点直订首选**（默认开）：到点到点直接提交首选，抢位最快。
+- **备选时段**：首选无空位时按备选再试一次。
+- **遍历其余时段**：备选也失败后，继续按搜索顺序试完其余时段。
+- **备选房间 / 搜索顺序**：控制换房范围与“房间优先 / 时段优先”。
+
+单条模式严格遵守**每账户每目标日仅一次 POST**：即便超时后切换房间/时段也不会重发（避免被判重复）。
+
+---
+
+## 并行预约
+
+点“并行预约…”打开面板，可对**同一天**添加多条任务（不同房间/时段），并发提交抢位。
+
+- **动态任务行**：每行独立选日期、房间、时段，可删除；“添加同一日期任务”加行。
+- **并发上限**：Spinbox 默认取代码常量 `MAX_PARALLEL_BOOKINGS`，范围 1..该常量。
+- **启动条**：任务列表下方醒目的“▶ 启动每日并行预约”按钮。
+- **失败后备选**（每行可勾，默认开）：该行主目标没订到时进入兜底级联。
+- **配置方案栏**：方案下拉、保存配置、载入、删除、刷新列表、导出CSV、导入CSV。
+
+并行模式去重粒度为 `(房间, 时段)`：同一天不同房间/时段可并行，完全相同的任务会被判重复。
+
+---
+
+## 失败兜底（级联）
+
+当一条并行任务结果“未落定”（无空位 / 提交失败 / 待核实，且非“成功/被拒/防重”），且勾选了“失败后备选”、还有可换房间时，进入兜底：
+
+- 复用主窗口的 **备选房间 / 遍历其余时段 / 搜索顺序** 设置。
+- **串行**逐个尝试（不并发），共用该任务的并发名额，不影响主任务速度。
+- 复用同一套防重记录，不重复提交相同“房间+时段”。
+- 已开始的时段自动跳过。
+- 防护上限：`CASCADE_MAX_TARGETS`（默认 12 个组合）、`CASCADE_BUDGET_SECONDS`（默认 20 分钟），避免串行队列过长错过开放窗口。
+
+> 说明：兜底按“房间只出现一次”去重，因此“房间优先”时不一定把每个房间的所有时段都走完；如需“每房间试完所有时段”可再调整。
+
+---
+
+## 配置方案与 CSV
+
+并行面板支持**命名配置方案**：
+
+- **保存配置**：把当前所有任务行 + 并发上限存成命名方案（写入 `parallel_profiles.json`），并**自动同步** `parallel_profiles.csv`。
+- **载入 / 删除 / 刷新**：管理已存方案。“上次使用”为只读历史，不删。
+- **导出CSV / 导入CSV**：显式 CSV 镜像，可用 Excel / 记事本直接编辑。
+
+CSV 列：`profile, parallel, date, room, slot, cascade`（一行一任务，`parallel` 每行重复）。
+`date` 兼容 `0/1/2` 或 `今天/明天/后天`；`cascade` 用 `1/0`。UTF-8 BOM 编码，Excel 打开中文不乱码。
+
+> JSON 是权威数据源，CSV 是可编辑镜像。手改 CSV 后点“导入CSV”读回（同名覆盖）。
+
+---
+
+## 存储机制与路径自定义
+
+**默认位置**：程序旁的 `XMUMDailyBookingData/`（EXE 同级；源码运行则在脚本同级）。
+
+**自定义位置**：默认目录里的 `data_path.txt`（一行绝对路径）作为指针：
+- 存在且有效 → 作为存储目录；
+- 不存在 → 用默认目录。
+
+**“配置文件夹 ▾”菜单**：
+
+| 项 | 作用 |
+|---|---|
+| 打开配置文件夹 | 资源管理器打开当前生效目录（不存在先建） |
+| 更改存储位置… | 选新目录 → 可选把现有配置复制过去（同名不覆盖）→ 切换并写指针 |
+| 恢复默认位置 | 删除指针，回到默认目录（不删自定义目录文件） |
+
+**纯显式原则**：打开并行窗口**不再**自动读历史覆盖输入；启动也**不再**自动写 `parallel.json` / “上次使用”。只有你点“保存/载入”才读写方案。
+
+存储的文件：
+
+| 文件 | 内容 |
+|---|---|
+| plan.json | 单条预约配置 |
+| login.dat | DPAPI 加密的登录会话 |
+| history.sqlite3 | 防重提交记录（主键 账号+日期+房间+时段） |
+| activity.log | 运行日志 |
+| parallel_profiles.json | 命名并行方案（权威） |
+| parallel_profiles.csv | 方案的可编辑 CSV 镜像 |
+| data_path.txt | 自定义存储路径指针（可选） |
+
+> 自定义目录勿放 `C:\Program Files\` 等需管理员权限处；`login.dat` 绑定当前 Windows 账户，换账户/机器需重新登录。
+
+---
+
+## 预约规则与防重
+
+| 场景 | 防重粒度 | 说明 |
+|---|---|---|
+| 单条模式 | 账号 + 日期（每日一次） | 当天已有任何记录即不再 POST，杜绝超时换房重发 |
+| 并行模式 | 账号 + 日期 + 房间 + 时段 | 同日不同房/时段可并行，完全相同任务判重 |
+| 兜底级联 | 账号 + 日期 + 房间 + 时段 | 与并行一致，复用防重记录 |
+
+- 可预约范围：今天 / 明天 / 后天。
+- 时段：学校提供的 2 小时段（09:00 起，每 2 小时一格）。
+- 预约当天时，触发时间须早于至少一个时段开始。
+
+---
+
+## 性能设计：为什么请求够快
+
+- **提交热路径零状态写入**：早期版本会在提交/调度中反复加锁写实时状态；现已改为“只登记一次配置”，状态窗口仅手动刷新。
+- **兜底串行、主任务并发并行**：兜底不与主任务抢同一空位，也不拖慢主请求。
+- **预连接/会话复用**：直订模式到点前预热会话，减少到点握手耗时。
+- **取舍**：默认 `MAX_PARALLEL_BOOKINGS` 保守值，避免触发学校限流；并发不是越高越好。
+
+---
+
+## 文件清单
+
+| 文件 | 说明 | 本轮是否改动 |
+|---|---|---|
+| library_booking.py | 预约引擎：请求、防重、并行调度、兜底、配置存储 | 是 |
+| simple_gui_booking.py | Tkinter GUI：主窗口、并行面板、配置方案、存储路径菜单 | 是 |
+| browser_login.py | 浏览器登录取 Cookie（临时 Edge 窗口） | 否（原样保留） |
+| test_booking.py | 单元测试（同日并行/每日防重/兜底展开/CSV 往返等） | 是 |
+| rooms.json | 房间号映射 | 数据文件 |
+| docs/windows-desktop.png | 主窗口界面截图（README 配图） | 是 |
+| README.md | 本说明 | 是 |
+
+---
+
+## 运行与构建
+
+运行（源码）：
+```bash
+pip install -r requirements.txt   # 若无该文件，依赖为标准库 + tkinter
 python simple_gui_booking.py
 ```
 
-1. Choose a room or room type, a preferred time slot, and an optional fallback. The date offset applies to the day the schedule fires in Malaysia time (UTC+8).
-2. Select **仅检查，不提交** to preview the current availability for today plus the selected offset. When prompted, sign in and complete the CAPTCHA in the university page opened in Edge.
-3. Select **启动每日预约** and confirm the first trigger and target date. Keep the application running and the computer awake and online. Select **停止** to stop the schedule.
+构建 EXE（PyInstaller，示例）：
+```bash
+pyinstaller --noconsole --onefile --name XMUMDailyBooking simple_gui_booking.py
+```
+> 如需 EXE 文件名带版本，可改 `--name XMUMDailyBooking-3.8`。默认配置仍存到 EXE 旁的 `XMUMDailyBookingData/`。
 
-Use your own account and follow the university's booking rules. Use [My Bookings](https://eservices.xmu.edu.my/space-booking/library-space-history) to verify an uncertain result or cancel a reservation.
+---
 
-## How it works
+## 测试
 
-- **Browser sign-in.** The university page handles the password and CAPTCHA. The app receives the booking session after sign-in and uses Windows DPAPI to encrypt it under the current Windows user.
-- **Availability and fallback.** The app checks the target day over HTTPS, verifies the booking button, and evaluates the preferred and fallback slots from the same page. It attempts to establish the connection just before the trigger. The runtime log records lookup and submission timings separately.
-- **Duplicate protection.** SQLite records each attempt before it is submitted, keyed by account and target date. An ambiguous response or cancellation after submission keeps that record so the app can avoid a repeat submission.
-
-## Test and build
-
-The tests use simulated clocks, HTML, and HTTP responses. They cover scheduling, room selection, cancellation, and duplicate protection.
-
-```powershell
-python -B test_booking.py
-python -m pip install pyinstaller
-python -m PyInstaller --onefile --windowed --name XMUMDailyBooking --add-data 'rooms.json;.' simple_gui_booking.py
+```bash
+python -B -m unittest test_booking.py
 ```
 
-The standalone Windows build is written to `dist\XMUMDailyBooking.exe`.
+覆盖：同日并行允许/完全重复拒绝、单条每日一次防重、兜底目标展开（时段优先房间去重/跳过已开始时段/数量上限/无备选）、配置方案 CSV 保存-导出-导入往返、中文日期与 cascade 解析等。约 39 项通过（1 项 Windows DPAPI 加密测试在非 Windows 跳过）。
+
+---
+
+## 排错 FAQ
+
+- **改了 MAX_PARALLEL_BOOKINGS 但默认还是旧值？** 打开窗口默认值已改为“只认常量”，不再被历史覆盖；若你曾存过方案，载入方案会用方案里的 parallel。
+- **默认勾选不生效？** 若 plan.json 已存过 `direct_submit:false`，旧配置优先；手动勾选保存或删除 plan.json 恢复默认。
+- **下拉框点空白后显示空？** 已修复（readonly Combobox 失焦回填），若仍异常请反馈具体控件。
+- **并行窗口没按钮？** 曾因解包字段数不匹配的回归，已修复并加了尺寸兜底。
+- **配置存哪了？** 默认 EXE 旁 `XMUMDailyBookingData/`；用“配置文件夹 → 打开配置文件夹”直接定位。
+- **登录失效？** 重新浏览器登录或重新导入 Cookie。
+- **显示成功但没订到？** 以学校“我的预约”为准，可能是学校端限制或已被他人抢先。
+
+---
+
+## 免责声明
+
+本工具仅为方便合规预约，请遵守学校相关规定，勿用于倒卖、恶意占座或绕过公平机制。因并发/自动化导致的账号风险由使用者自行承担。
+

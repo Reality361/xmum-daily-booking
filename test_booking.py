@@ -9,13 +9,13 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 import gzip
 import os
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from time import monotonic
 import library_booking as b
 
 T = datetime(2026, 12, 22, tzinfo=b.MYT)
 D = date(2026, 12, 24)
-PLAN = b.Plan()
+PLAN = b.Plan(direct_submit=False)
 HEADER = '<meta name="csrf-token" content="fresh"><input id="booking_date" data-userid="example">'
 BUTTON = """<button type="button" class="btn btn-sm my-1 me-2 hover-scale booking-btn btn-primary"
     data-booking-room-name="W245" data-booking-room-id="14" data-booking-date="2026-12-24"
@@ -41,6 +41,22 @@ class StopClock:
 
 
 class Tests(unittest.TestCase):
+    def test_batch_checks_limit_and_unique_days(self):
+        first = b.Plan(direct_submit=True, offset=1)
+        second = b.Plan(direct_submit=True, offset=2)
+        with self.assertRaises(b.BookingError):
+            b.DirectBatch((first, first), 2)
+        with self.assertRaises(b.BookingError):
+            b.DirectBatch((first, second), b.MAX_PARALLEL_BOOKINGS + 1)
+        batch = b.DirectBatch((first, second), 2)
+        ready = Barrier(2, timeout=3)
+
+        def action(plan):
+            ready.wait()
+            return plan.offset
+
+        self.assertEqual(batch.run(action, batch.plans), (1, 2))
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -209,6 +225,23 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.portal.page.call_count, 2)
         self.portal.submit.assert_called_once()
 
+    def test_time_priority_combines_all_rooms_and_all_slots(self):
+        success_id = b.ROOMS_BY_TYPE["success"][0]
+        earlier_category = BUTTON.replace('id="14"', f'id="{success_id}"').replace(
+            "W245", b.ROOMS[success_id]
+        ).replace("17:00", "09:00").replace("19:00", "11:00")
+        page = b.Page(HEADER + earlier_category + BUTTON)
+        options = dict(room=b.ALL_ROOMS, all_slots=True, search_order=b.SLOTS_FIRST)
+        self.assertEqual(page.choose(b.Plan(**options), D), b.Selection("14", "17:00-19:00"))
+        self.assertEqual(
+            page.choose(b.Plan(slot="19:00-21:00", backup_slot="17:00-19:00", **options), D),
+            b.Selection("14", "17:00-19:00"),
+        )
+        self.assertEqual(
+            b.Page(HEADER + earlier_category).choose(b.Plan(**options), D),
+            b.Selection(success_id, "09:00-11:00"),
+        )
+
     def test_room_type_uses_first_available_room_in_preferred_slot(self):
         w246 = BUTTON.replace("W245", "W246").replace('id="14"', 'id="15"')
         n201 = BUTTON.replace("W245", "N201").replace('id="14"', 'id="16"')
@@ -243,6 +276,71 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(b.BookingError, "没有返回目标日期"):
             b.execute(self.portal, self.dir, b.Plan(room="group"), D)
         self.portal.submit.assert_not_called()
+
+    def test_all_rooms_follow_category_priority_across_slots(self):
+        plan = b.Plan(room=b.ALL_ROOMS, backup_slot="15:00-17:00", all_slots=True)
+        room_ids = [room for group in plan.room_groups for room in group]
+        self.assertCountEqual(room_ids, b.ROOMS)
+        success_id = plan.room_groups[0][-1]
+        success = BUTTON.replace('id="14"', f'id="{success_id}"').replace(
+            "W245", b.ROOMS[success_id]
+        ).replace("17:00", "09:00").replace("19:00", "11:00")
+        self.portal.page.return_value = b.Page(HEADER + BUTTON + success)
+        result, message = b.execute(self.portal, self.dir, plan, D, True, clock=lambda: T)
+        self.assertEqual(result, "success")
+        self.assertIn(b.ROOMS[success_id], message)
+        self.assertIn("09:00-11:00", message)
+        self.portal.page.assert_called_once_with(D)
+        self.portal.submit.assert_called_once()
+
+    def test_category_skips_started_slots_and_stays_in_scope(self):
+        plan = b.Plan(room="group", backup_slot="15:00-17:00", all_slots=True)
+        last_group_id = plan.room_groups[0][-1]
+        late_group = BUTTON.replace('id="14"', f'id="{last_group_id}"').replace(
+            "W245", b.ROOMS[last_group_id]
+        ).replace("19:00", "21:00").replace("17:00", "19:00")
+        success_id = b.ROOMS_BY_TYPE["success"][0]
+        other_category = late_group.replace(
+            f'id="{last_group_id}"', f'id="{success_id}"'
+        ).replace(b.ROOMS[last_group_id], b.ROOMS[success_id])
+        self.portal.page.return_value = b.Page(HEADER + BUTTON + other_category + late_group)
+        same_day = datetime.combine(D, datetime.min.time(), b.MYT).replace(hour=18)
+        result, _ = b.execute(self.portal, self.dir, plan, D, True, clock=lambda: same_day)
+        self.assertEqual(result, "success")
+        chosen = self.portal.submit.call_args.args[0]
+        self.assertEqual((chosen.room, chosen.slot), (last_group_id, "19:00-21:00"))
+
+    def test_all_rooms_with_no_open_slot_does_not_submit(self):
+        self.portal.page.return_value = b.Page(HEADER + BLOCKED)
+        plan = b.Plan(room=b.ALL_ROOMS, all_slots=True)
+        self.assertEqual(
+            b.execute(self.portal, self.dir, plan, D, True, clock=lambda: T)[0], "unavailable"
+        )
+        self.portal.page.assert_called_once_with(D)
+        self.portal.submit.assert_not_called()
+
+    def test_fixed_room_expands_to_same_type_and_records_fallback(self):
+        other_id = "15"
+        other = BUTTON.replace('id="14"', f'id="{other_id}"').replace("W245", b.ROOMS[other_id])
+        self.portal.page.return_value = b.Page(HEADER + BLOCKED + other)
+        plan = b.Plan(backup_slot="15:00-17:00", all_slots=True, backup_rooms=b.SAME_TYPE)
+        report = Mock()
+        state, _ = b.execute(
+            self.portal, self.dir, plan, D, True, clock=lambda: T, report=report
+        )
+        self.assertEqual(state, "success")
+        self.assertEqual(self.portal.submit.call_args.args[0].room, other_id)
+        self.portal.page.assert_called_once_with(D)
+        report.assert_any_call("检查 W245 · 17:00-19:00 · 不可预约。", detail=True)
+        report.assert_any_call(f"选中备选空位 {D}  ·  W246  ·  17:00-19:00。")
+        self.assertTrue(any(
+            call.args[0].startswith("进入备选") for call in report.call_args_list
+        ))
+
+    def test_all_room_fallback_lists_each_room_only_once(self):
+        for room in ("14", "group"):
+            plan = b.Plan(room=room, backup_rooms=b.ALL_ROOMS)
+            self.assertCountEqual([item for group in plan.room_groups for item in group], b.ROOMS)
 
     def test_login_form_detection(self):
         with self.assertRaisesRegex(b.LoginError, "学校返回了登录页"):
@@ -354,9 +452,40 @@ class Tests(unittest.TestCase):
 
         b.schedule(
             PLAN, timer, action, self.fail, timer.now,
-            prepare=lambda budget: seen.append((timer.t, budget)),
+            prepare=lambda budget, due: seen.append((timer.t, budget, due)),
         )
-        self.assertEqual(seen, [(T - timedelta(seconds=5), 4.5), (T, D, True)])
+        self.assertEqual(seen, [(T - timedelta(seconds=5), 4.5, T), (T, D, True)])
+
+    def test_direct_booking_submits_only_the_primary_slot_at_trigger(self):
+        plan = b.Plan(direct_submit=True, backup_slot="15:00-17:00", all_slots=True)
+        page = b.Page(HEADER + BLOCKED)
+        early = T - timedelta(milliseconds=1)
+        result = b.execute_direct(
+            self.portal, self.dir, plan, T, page, lambda: False, clock=lambda: early,
+        )
+        self.assertEqual(result[0], "skip")
+        self.portal.submit.assert_not_called()
+        for expected in ("success", "duplicate"):
+            result = b.execute_direct(
+                self.portal, self.dir, plan, T, page, lambda: False, clock=lambda: T,
+            )
+            self.assertEqual(result[0], expected)
+        self.portal.page.assert_not_called()
+        self.portal.submit.assert_called_once_with(b.Selection(plan.room, plan.slot), D, page, due=T)
+
+    def test_direct_preparation_runs_before_midnight_without_moving_trigger(self):
+        timer = StopClock(T - timedelta(seconds=32))
+        seen = []
+
+        def action(day, submit):
+            seen.append((timer.t, day, submit))
+            timer.done = True
+
+        b.schedule(
+            b.Plan(direct_submit=True), timer, action, self.fail, timer.now,
+            prepare=lambda budget, due: seen.append((timer.t, budget, due)),
+        )
+        self.assertEqual(seen, [(T - timedelta(seconds=30), 29.5, T), (T, D, True)])
 
     @patch("library_booking.http.client.HTTPSConnection")
     def test_stop_during_get_releases_request_without_saving(self, https):
