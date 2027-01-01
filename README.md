@@ -208,15 +208,15 @@ CSV 列：`profile, parallel, date, room, slot, cascade`（一行一任务，`pa
 
 ## 文件清单
 
-| 文件 | 说明 | 本轮是否改动 |
-|---|---|---|
-| library_booking.py | 预约引擎：请求、防重、并行调度、兜底、配置存储 | 是 |
-| simple_gui_booking.py | Tkinter GUI：主窗口、并行面板、配置方案、存储路径菜单 | 是 |
-| browser_login.py | 浏览器登录取 Cookie（临时 Edge 窗口） | 否（原样保留） |
-| test_booking.py | 单元测试（同日并行/每日防重/兜底展开/CSV 往返等） | 是 |
-| rooms.json | 房间号映射 | 数据文件 |
-| docs/windows-desktop.png | 主窗口界面截图（README 配图） | 是 |
-| README.md | 本说明 | 是 |
+| 文件 | 说明 |
+|---|---|
+| library_booking.py | 预约引擎：请求、防重、并行调度、兜底、配置存储 |
+| simple_gui_booking.py | Tkinter GUI：主窗口、并行面板、配置方案、存储路径菜单 |
+| browser_login.py | 浏览器登录取 Cookie（临时 Edge 窗口） |
+| test_booking.py | 单元测试（同日并行/每日防重/兜底展开/CSV 往返等） |
+| rooms.json | 房间号映射 |
+| docs/windows-desktop.png | 主窗口界面截图（README 配图） |
+| README.md | 本说明 |
 
 ---
 
