@@ -2,6 +2,7 @@
 
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -46,6 +47,8 @@ class Tests(unittest.TestCase):
         second = b.Plan(direct_submit=True, offset=2)
         with self.assertRaises(b.BookingError):
             b.DirectBatch((first, first), 2)
+        with self.assertRaises(b.BookingError):
+            b.DirectBatch((first, b.Plan(offset=1, cascade=True)), 2)
         with self.assertRaises(b.BookingError):
             b.DirectBatch((first, second), b.MAX_PARALLEL_BOOKINGS + 1)
         batch = b.DirectBatch((first, second), 2)
@@ -443,7 +446,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(portal.conn.request.call_count, 1)
 
     def test_preconnect_happens_before_but_does_not_move_trigger(self):
-        timer = StopClock(T - timedelta(seconds=8))
+        timer = StopClock(T - timedelta(seconds=125))
         seen = []
 
         def action(day, submit):
@@ -454,7 +457,7 @@ class Tests(unittest.TestCase):
             PLAN, timer, action, self.fail, timer.now,
             prepare=lambda budget, due: seen.append((timer.t, budget, due)),
         )
-        self.assertEqual(seen, [(T - timedelta(seconds=5), 4.5, T), (T, D, True)])
+        self.assertEqual(seen, [(T - timedelta(seconds=120), 119.5, T), (T, D, True)])
 
     def test_direct_booking_submits_only_the_primary_slot_at_trigger(self):
         plan = b.Plan(direct_submit=True, backup_slot="15:00-17:00", all_slots=True)
@@ -474,7 +477,7 @@ class Tests(unittest.TestCase):
         self.portal.submit.assert_called_once_with(b.Selection(plan.room, plan.slot), D, page, due=T)
 
     def test_direct_preparation_runs_before_midnight_without_moving_trigger(self):
-        timer = StopClock(T - timedelta(seconds=32))
+        timer = StopClock(T - timedelta(seconds=122))
         seen = []
 
         def action(day, submit):
@@ -485,7 +488,185 @@ class Tests(unittest.TestCase):
             b.Plan(direct_submit=True), timer, action, self.fail, timer.now,
             prepare=lambda budget, due: seen.append((timer.t, budget, due)),
         )
-        self.assertEqual(seen, [(T - timedelta(seconds=30), 29.5, T), (T, D, True)])
+        self.assertEqual(seen, [(T - timedelta(seconds=120), 119.5, T), (T, D, True)])
+
+    def test_trigger_spins_through_simulated_windows_wait_jitter(self):
+        timer = StopClock(T - timedelta(milliseconds=250), late=0.015)
+        waits = []
+
+        def counter():
+            timer.t += timedelta(microseconds=50)
+            return int((timer.t - T).total_seconds() * 1_000_000_000)
+
+        def action(day, submit):
+            self.assertEqual((day, submit), (D, True))
+            self.assertGreaterEqual(timer.t, T)
+            self.assertLess(timer.t - T, timedelta(milliseconds=1))
+            timer.done = True
+
+        initial_wait = timer.wait
+
+        def wait(seconds):
+            waits.append(seconds)
+            initial_wait(seconds)
+
+        timer.wait = wait
+        b.schedule(PLAN, timer, action, self.fail, timer.now, counter=counter)
+        self.assertEqual(waits, [0.15])
+
+    def test_http_date_estimate_ignores_cached_and_slow_responses(self):
+        headers = Message()
+        headers["Date"] = "Mon, 21 Dec 2026 16:00:00 GMT"
+        received = T + timedelta(milliseconds=400)
+        low, high = b.clock_offset_range(headers, received, 0.2)
+        self.assertAlmostEqual(low, -0.4)
+        self.assertAlmostEqual(high, 0.8)
+        self.assertIsNone(b.clock_offset_range(headers, received, 1.1))
+        headers["Age"] = "15"
+        self.assertIsNone(b.clock_offset_range(headers, received, 0.2))
+
+    def test_warm_connection_is_reused_for_prepared_post_without_local_io(self):
+        accepted, posted = Event(), Event()
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def reply(self, body):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                requests.append((self.command, self.connection))
+                self.reply(HEADER.encode())
+
+            def do_POST(self):
+                requests.append((self.command, self.connection))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                posted.set()
+                self.reply(b'{"success":true}')
+
+            def log_message(self, *_):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            def get_request(self):
+                connection = super().get_request()
+                accepted.set()
+                return connection
+
+        with Server(("127.0.0.1", 0), Handler) as server:
+            loop = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            loop.start()
+            portal = b.Portal(Mock(), {b.SESSION: "offline"}, report=Mock())
+            portal.conn = b.http.client.HTTPConnection(*server.server_address, timeout=2)
+            try:
+                portal.warm_up(2)
+                self.assertTrue(accepted.wait(2))
+                self.assertEqual(requests, [])
+                page = portal.page(b.now().date(), timeout=2)
+                self.assertEqual([method for method, _ in requests], ["GET"])
+                portal.warm_up(2, check_idle=True)
+                portal.report.reset_mock()
+                portal.vault.save.reset_mock()
+                origin = portal.conn.request
+
+                def request(*args, **kwargs):
+                    portal.report.assert_not_called()
+                    portal.vault.save.assert_not_called()
+                    self.assertEqual(db.call_count, 1, "SQLite accessed again before POST")
+                    self.assertEqual(encode.call_count, 1, "POST encoded again at dispatch")
+                    return origin(*args, **kwargs)
+
+                with (patch.object(b.sqlite3, "connect", wraps=b.sqlite3.connect) as db,
+                      patch.object(b, "urlencode", wraps=b.urlencode) as encode,
+                      patch.object(portal.conn, "request", side_effect=request)):
+                    job, error = b.prepare_direct(portal, self.dir, b.Plan(), b.now(), page,
+                                                  daily_once=True)
+                    self.assertIsNone(error)
+                    dispatch = b.ScheduledDispatch(
+                        lambda item, gate: item.run(gate, portal.report), (job,),
+                    )
+                    try:
+                        self.assertFalse(posted.wait(0.04))
+                        self.assertEqual(dispatch.fire()[0][0], "success")
+                    finally:
+                        dispatch.close()
+                self.assertTrue(posted.is_set())
+                self.assertEqual([method for method, _ in requests], ["GET", "POST"])
+                self.assertIs(requests[0][1], requests[1][1])
+                self.assertEqual(db.call_count, 2)
+                portal.vault.save.assert_called_once()
+            finally:
+                portal.close()
+                server.shutdown()
+                loop.join(2)
+
+    @patch("library_booking.http.client.HTTPSConnection")
+    def test_idle_preconnect_is_replaced_before_trigger(self, https):
+        portal = b.Portal(Mock(), {b.SESSION: "offline"})
+        conn = portal.conn
+        conn.close.side_effect = lambda: setattr(conn, "sock", None)
+        conn.connect.side_effect = lambda: setattr(conn, "sock", Mock())
+        conn.sock = None
+        portal.warm_up(2)
+        first = conn.sock
+        with patch.object(b.select, "select", return_value=([first], [], [])):
+            portal.warm_up(2, check_idle=True)
+        self.assertEqual(conn.connect.call_count, 2)
+        self.assertIsNot(conn.sock, first)
+        conn.request.assert_not_called()
+
+    @patch("library_booking.http.client.HTTPSConnection")
+    def test_cancelling_armed_post_releases_only_unsent_claim(self, https):
+        portal = b.Portal(Mock(), {b.SESSION: "offline"}, stop=Event())
+        portal.referer = b.PAGE
+        page = b.Page(HEADER)
+        due = b.now()
+        plan = b.Plan()
+        job, error = b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)
+        self.assertIsNone(error)
+        dispatch = b.ScheduledDispatch(lambda item, gate: item.run(gate, None), (job,))
+        dispatch.close()
+        self.assertEqual(dispatch.jobs[0].result()[0], "skip")
+        portal.conn.request.assert_not_called()
+        rearmed, error = b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)
+        self.assertIsNone(error)
+        rearmed.claim.release()
+
+    @patch("library_booking.http.client.HTTPSConnection")
+    def test_failed_prepared_post_is_never_replayed(self, https):
+        portal = b.Portal(Mock(), {b.SESSION: "offline"})
+        portal.referer = b.PAGE
+        portal.conn.request.side_effect = b.ssl.SSLEOFError("offline test")
+        page = b.Page(HEADER)
+        due = b.now()
+        plan = b.Plan()
+        job, _ = b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)
+        dispatch = b.ScheduledDispatch(lambda item, gate: item.run(gate, None), (job,))
+        try:
+            self.assertEqual(dispatch.fire()[0][0], "unknown")
+        finally:
+            dispatch.close()
+        portal.conn.request.assert_called_once()
+        self.assertEqual(b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)[1][0],
+                         "duplicate")
+
+    def test_daily_claim_is_atomic_across_two_rooms(self):
+        page = b.Page(HEADER)
+        ready = Barrier(2, timeout=3)
+        rooms = ("14", "15")
+        batch = b.DirectBatch(tuple(b.Plan(room=room) for room in rooms), 2)
+
+        def claim(room):
+            ready.wait()
+            return b.claim_attempt(self.dir, b.Selection(room, PLAN.slot), D, page, True)
+
+        results = batch.run(claim, rooms)
+        self.assertCountEqual([result[0] if result else "claimed" for _, result in results],
+                              ["claimed", "duplicate"])
 
     @patch("library_booking.http.client.HTTPSConnection")
     def test_stop_during_get_releases_request_without_saving(self, https):

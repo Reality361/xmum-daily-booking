@@ -10,9 +10,11 @@ import io
 import json
 import os
 import re
+import select
 import socket
 import sqlite3
 import ssl
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -22,7 +24,7 @@ from http.cookies import SimpleCookie
 from itertools import product
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, perf_counter, perf_counter_ns
 from urllib.parse import urlencode
 
 HOST = "eservices.xmu.edu.my"
@@ -51,8 +53,9 @@ ROOMS_BY_TYPE = {
 }
 SLOTS = tuple(f"{h:02}:00-{h+2:02}:00" for h in range(9, 21, 2))
 GRACE = 300
-WARMUP_SECONDS = 5
-DIRECT_PREP_SECONDS = 30
+WARMUP_SECONDS = 120
+FINAL_WARMUP_SECONDS = 5
+TRIGGER_SPIN_SECONDS = 0.1
 MAX_PARALLEL_BOOKINGS = 5
 PAGE_TIMEOUT = 85
 SUBMIT_TIMEOUT = 75
@@ -77,8 +80,75 @@ class RequestStopped(BookingError):
     pass
 
 
+class SubmissionWindowClosed(BookingError):
+    pass
+
+
 def now():
     return datetime.now(MYT)
+
+
+def wait_for_trigger(due, stop, clock, counter):
+    """Use a monotonic deadline for the final fraction of a second."""
+    while not stop.is_set():
+        left = (due - clock()).total_seconds()
+        if left <= 0:
+            return True
+        if left > TRIGGER_SPIN_SECONDS:
+            stop.wait(min(left - TRIGGER_SPIN_SECONDS, 10))
+            continue
+        deadline = counter() + round(left * 1_000_000_000)
+        while counter() < deadline:
+            if stop.is_set():
+                return False
+        # Check wall time again in case Windows moved the clock backwards.
+    return False
+
+
+def clock_offset_range(headers, received, elapsed):
+    """Estimate the HTTP clock offset, allowing for Date rounding and network delay."""
+    if not 0 <= elapsed <= 1 or headers.get("Age", "0").strip() != "0":
+        return None
+    try:
+        server = parsedate_to_datetime(headers["Date"])
+        low = (server - received).total_seconds()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return low, low + 1 + elapsed
+
+
+class TriggerGate:
+    def __init__(self):
+        self.ready = Event()
+        self.fired = False
+
+    def fire(self):
+        self.fired = True
+        self.ready.set()
+
+    def cancel(self):
+        self.ready.set()
+
+
+class ScheduledDispatch:
+    """Start workers before the trigger and release the prepared requests together."""
+
+    def __init__(self, send, inputs, parallel=1):
+        self.gate = TriggerGate()
+        self.pool = ThreadPoolExecutor(max_workers=parallel)
+        try:
+            self.jobs = tuple(self.pool.submit(send, item, self.gate) for item in inputs)
+        except BaseException:
+            self.close()
+            raise
+
+    def fire(self):
+        self.gate.fire()
+        return tuple(job.result() for job in self.jobs)
+
+    def close(self):
+        self.gate.cancel()
+        self.pool.shutdown()
 
 
 @dataclass(frozen=True)
@@ -604,7 +674,7 @@ def observe(stop, probe, report, clock=now):
 
 
 class Portal:
-    def __init__(self, vault, cookies=None, stop=None, report=None, save_session=True):
+    def __init__(self, vault, cookies=None, stop=None, report=None, save_session=True, context=None):
         self.vault = vault
         self.cookies = vault.load() if cookies is None else cookies.copy()
         self.stop = stop
@@ -612,9 +682,10 @@ class Portal:
         self.save_session = save_session
         self.note = ""
         self.session_updated_at = None
-        self.context = ssl.create_default_context()
+        self.context = context if context is not None else ssl.create_default_context()
         self.conn = self.new_connection()
         self.preconnected = False
+        self.clock_offset = None
 
     def new_connection(self):
         return http.client.HTTPSConnection(HOST, timeout=12, context=self.context)
@@ -623,10 +694,14 @@ class Portal:
         if self.conn is not None:
             self.conn.close()
 
-    def transfer(self, operation, timeout, on_sent=None):
+    def transfer(self, operation, timeout, on_sent=None, gate=None):
         """Bound the whole network wait, including DNS. Only this caller may save state."""
         if self.stop is not None and self.stop.is_set():
             raise RequestStopped()
+        if gate is not None and gate.ready.is_set() and not gate.fired:
+            raise RequestStopped()
+        if self.conn is None:
+            self.conn = self.new_connection()
         conn = self.conn
         done, cancelled, sending = Event(), Event(), Event()
         result = []
@@ -634,13 +709,20 @@ class Portal:
 
         def run():
             try:
-                started = monotonic()
+                started = perf_counter()
                 if conn.sock is None:
                     conn.connect()
                 sockets.append(conn.sock)
+                connect_time = perf_counter() - started
+                if gate is not None:
+                    while not gate.ready.wait(0.05):
+                        if cancelled.is_set():
+                            raise RequestStopped()
+                    if not gate.fired:
+                        raise RequestStopped()
                 if cancelled.is_set() or (self.stop is not None and self.stop.is_set()):
                     raise RequestStopped()
-                value = operation(conn, monotonic() - started, sending)
+                value = operation(conn, connect_time, sending)
                 result.append((value, None))
             except Exception as exc:
                 result.append((None, exc))
@@ -649,7 +731,7 @@ class Portal:
                 if cancelled.is_set():
                     conn.close()
 
-        deadline = monotonic() + timeout
+        deadline = monotonic() + timeout if gate is None or gate.fired else None
         Thread(target=run, daemon=True).start()
         while True:
             if on_sent and sending.is_set():
@@ -660,8 +742,11 @@ class Portal:
                 if error is not None:
                     raise error
                 return value
-            stopped = self.stop is not None and self.stop.is_set()
-            remaining = deadline - monotonic()
+            stopped = ((self.stop is not None and self.stop.is_set())
+                       or (gate is not None and gate.ready.is_set() and not gate.fired))
+            if deadline is None and gate.fired:
+                deadline = monotonic() + timeout
+            remaining = deadline - monotonic() if deadline is not None else 0.05
             if stopped or remaining <= 0:
                 cancelled.set()
                 self.conn = None
@@ -678,11 +763,30 @@ class Portal:
                 raise TimeoutError(f"request exceeded {timeout:g}s")
             done.wait(min(remaining, 0.05))
 
-    def warm_up(self, timeout):
+    def warm_up(self, timeout, *, check_idle=False):
+        if check_idle and self.conn is not None and self.conn.sock is not None:
+            readable, _, failed = select.select([self.conn.sock], [], [self.conn.sock], 0)
+            if readable or failed:
+                self.close()
         self.transfer(lambda conn, elapsed, sending: None, timeout)
+        sock = self.conn.sock
+        if isinstance(sock, socket.socket):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+                    sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 15_000, 3_000))
+                elif hasattr(socket, "TCP_KEEPIDLE"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+            except OSError:
+                pass
         self.preconnected = True
 
     def request(self, method, path, data=None, referer=None, timeout=PAGE_TIMEOUT, due=None):
+        send = self.prepare_request(method, path, data, referer, timeout, due)
+        return send()
+
+    def prepare_request(self, method, path, data=None, referer=None, timeout=PAGE_TIMEOUT,
+                        due=None, expires=None):
         headers = {
             "Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()),
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XMUMSuperFastBook/3.8",
@@ -702,16 +806,22 @@ class Portal:
                 }
             )
             body = urlencode(data).encode("ascii")
+        return lambda gate=None: self.exchange(method, path, headers, body, timeout, due, expires, gate)
+
+    def exchange(self, method, path, headers, body, timeout, due, expires, gate):
         sent_at = None
 
         def round_trip(conn, connect_time, sending):
             nonlocal sent_at
-            started = monotonic()
+            if expires is not None and not due <= now() < expires:
+                raise SubmissionWindowClosed()
+            started = perf_counter()
             conn.request(method, path, body=body, headers=headers)
             sent_at = now()
             sending.set()
             resp = conn.getresponse()
-            headers_at = monotonic()
+            headers_at = perf_counter()
+            received_at = now()
             # Only successful responses can contain useful page or result data.
             raw = b""
             if 200 <= resp.status < 300:
@@ -720,36 +830,40 @@ class Portal:
                 resp.close()
                 conn.close()
             return (resp.status, resp.headers, raw, connect_time,
-                    headers_at - started, monotonic() - headers_at)
+                    headers_at - started, perf_counter() - headers_at, received_at)
 
         on_sent = None
         if method == "POST" and self.report:
             def on_sent():
                 stamp = sent_at.strftime("%H:%M:%S.%f")[:-3]
-                delay = f"，较触发点晚 {(sent_at - due).total_seconds() * 1000:.0f} 毫秒" if due else ""
+                delay = f"，相对触发点 {(sent_at - due).total_seconds() * 1000:+.1f} 毫秒" if due else ""
                 self.report(f"预约请求已发出（本机 {stamp}{delay}），正在等学校确认。")
         warmed = self.preconnected and method == "GET"
         self.preconnected = False
         started = monotonic()
         deadline = started + timeout
         try:
-            response = self.transfer(round_trip, timeout, on_sent)
-        except (http.client.RemoteDisconnected, ConnectionError):
+            response = self.transfer(round_trip, timeout, on_sent, gate)
+        except (http.client.RemoteDisconnected, ConnectionError, ssl.SSLEOFError):
             remaining = deadline - monotonic()
             if not warmed or remaining <= 0:
+                if method == "POST":
+                    self.close()
                 raise
             if self.report:
                 self.report("预连接已断开，重新建立连接并查询。")
             self.close()
             self.conn = self.new_connection()
             response = self.transfer(round_trip, remaining)
-        status, response_headers, raw, connect, headers_time, body_time = response
+        status, response_headers, raw, connect, headers_time, body_time, received = response
         if self.report:
             label = "查询空位" if method == "GET" else "提交响应"
             self.report(
-                f"{label} {monotonic() - started:.2f} 秒，HTTP {status}"
-                f"（建连 {connect:.2f}，等待响应头 {headers_time:.2f}，接收正文 {body_time:.2f}）。"
+                f"{label} {connect + headers_time + body_time:.3f} 秒，HTTP {status}"
+                f"（建连 {connect:.3f}，等待响应头 {headers_time:.3f}，接收正文 {body_time:.3f}）。"
             )
+        if method == "GET":
+            self.clock_offset = clock_offset_range(response_headers, received, headers_time)
         if len(raw) > MAX_RESPONSE:
             raise BookingError("响应过大，无法确认结果。")
         if response_headers.get("Content-Encoding", "").strip().lower() == "gzip" and raw:
@@ -757,7 +871,6 @@ class Portal:
                 raw = source.read(MAX_RESPONSE + 1)
             if len(raw) > MAX_RESPONSE:
                 raise BookingError("解压后的响应过大，无法确认结果。")
-        received = now()
         self.note = apply_headers(self.cookies, response_headers, received)
         self.session_updated_at = received if self.note.startswith("学校已下发会话 Cookie") else None
         return status, raw.decode("utf-8", errors="replace")
@@ -776,6 +889,9 @@ class Portal:
         return page
 
     def submit(self, plan, day, page, *, due=None):
+        return self.prepare_submit(plan, day, page, due=due)()
+
+    def prepare_submit(self, plan, day, page, *, due=None, expires=None):
         start, end = plan.slot.split("-")
         data = {
             "_token": page.csrf,
@@ -784,11 +900,16 @@ class Portal:
             "bookingStartTime": start,
             "bookingEndTime": end,
         }
-        status, body = self.request("POST", BOOK, data, self.referer, timeout=SUBMIT_TIMEOUT, due=due)
-        outcome = interpret(status, body)
-        if self.save_session:
-            self.vault.save(self.cookies)
-        return outcome
+        send = self.prepare_request("POST", BOOK, data, self.referer, SUBMIT_TIMEOUT, due, expires)
+
+        def submit(gate=None):
+            status, body = send(gate)
+            outcome = interpret(status, body)
+            if self.save_session:
+                self.vault.save(self.cookies)
+            return outcome
+
+        return submit
 
 
 def execute(portal, folder, plan, day, live=False, stopped=lambda: False, clock=now, wait=None,
@@ -856,6 +977,25 @@ def execute_direct(portal, folder, plan, due, page, stopped, report=None, clock=
                        due, daily_once=daily_once)
 
 
+def prepare_direct(portal, folder, plan, due, page, daily_once=False):
+    """Build and reserve the primary POST before the release time."""
+    if page is None or not plan.direct_booking:
+        return None, ("skip", "快速提交条件未满足，未发送预约请求。")
+    day = plan.target(due)
+    selected = Selection(plan.room, plan.slot)
+    expires = due + timedelta(seconds=GRACE)
+    if plan.offset == 0:
+        starts = datetime.fromisoformat(f"{day}T{selected.slot[:5]}").replace(tzinfo=MYT)
+        if due >= starts:
+            return None, ("skip", "首选时段已开始，未提交。")
+        expires = min(expires, starts)
+    send = portal.prepare_submit(selected, day, page, due=due, expires=expires)
+    claim, result = claim_attempt(folder, selected, day, page, daily_once)
+    if claim is None:
+        return None, result
+    return PreparedSubmission(claim, send, due, expires, portal.stop), None
+
+
 # 视为“已订到”的结果：不必再兜底；其余（unavailable/failed/skip/unknown 等）继续换房换时段
 SETTLED_STATES = frozenset({"success", "rejected", "duplicate"})
 
@@ -905,67 +1045,122 @@ def submit_once(portal, folder, selected, day, page, stopped, report, due=None,
                 daily_once=False):
     if stopped():
         return "skip", "任务已停止，未提交。"
+    claim, result = claim_attempt(folder, selected, day, page, daily_once)
+    if claim is None:
+        return result
+    if stopped():
+        claim.release()
+        return "skip", "任务已停止，未提交。"
+    if due is None:
+        send = lambda: portal.submit(selected, day, page)
+    else:
+        send = lambda: portal.submit(selected, day, page, due=due)
+    return finish_attempt(claim, send, report)
+
+
+@dataclass
+class AttemptClaim:
+    path: Path
+    key: tuple
+    selected: Selection
+    day: date
+    active: bool = True
+
+    def release(self):
+        if self.active:
+            self.write(
+                "DELETE FROM attempts WHERE account=? AND day=? AND room=? AND slot=? "
+                "AND state='pending'", self.key,
+            )
+
+    def finish(self, state):
+        self.write(
+            "UPDATE attempts SET state=? WHERE account=? AND day=? AND room=? AND slot=?",
+            (state, *self.key),
+        )
+
+    def write(self, sql, values):
+        # Once a send is possible, an update error must leave the durable claim in place.
+        self.active = False
+        db = sqlite3.connect(self.path, timeout=1, isolation_level=None)
+        try:
+            db.execute(sql, values)
+        finally:
+            db.close()
+
+
+@dataclass
+class PreparedSubmission:
+    claim: AttemptClaim
+    send: Callable
+    due: datetime
+    expires: datetime
+    stop: Event | None
+
+    def run(self, gate, report):
+        # Queued jobs may start after the window closes or after the user stops.
+        if self.stop is not None and self.stop.is_set():
+            self.claim.release()
+            return "skip", "任务已停止，未提交。"
+        if gate.fired and now() >= self.expires:
+            self.claim.release()
+            return "skip", "已超出本次直订的提交时间，未提交。"
+        return finish_attempt(self.claim, lambda: self.send(gate), report, gate)
+
+
+def claim_attempt(folder, selected, day, page, daily_once):
     account = hashlib.sha256(page.user.strip().lower().encode()).hexdigest()
-    # 去重粒度：账户 + 日期 + 房间 + 时段。
-    # 同一天不同房间/时段视为不同任务，可并行提交；完全相同的任务仍只提交一次。
     key = (account, str(day), selected.room, selected.slot)
-    db = sqlite3.connect(folder / "history.sqlite3", timeout=1, isolation_level=None)
+    path = folder / "history.sqlite3"
+    db = sqlite3.connect(path, timeout=1, isolation_level=None)
     try:
+        # The daily guard and the insert must observe the same transaction.
+        db.execute("BEGIN IMMEDIATE")
         db.execute(
             "CREATE TABLE IF NOT EXISTS attempts (account TEXT, day TEXT, room TEXT, slot TEXT, state TEXT, PRIMARY KEY(account, day, room, slot))"
         )
         _migrate_attempts_table(db)
-        # 单条模式护栏：每账户每个目标日仅尝试一次 POST。超时/失败结果不确定时，
-        # 绝不换另一个房间或时段再发，避免同一天重复预约。并行模式不走此分支。
         if daily_once:
             row = db.execute(
                 "SELECT state FROM attempts WHERE account=? AND day=? LIMIT 1",
                 (account, str(day)),
             ).fetchone()
             if row is not None:
-                run_state_task(selected.room, selected.slot, "duplicate",
-                               "本机当天已有提交记录，未重复提交")
-                return "duplicate", "此账户当天已有提交记录（结果未确认时不再改约其他房间/时段），已防止重复预约。请查看 My Bookings。"
+                db.commit()
+                return None, ("duplicate", "此账户当天已有提交记录，已防止重复预约。请查看 My Bookings。")
         try:
             db.execute(
                 "INSERT INTO attempts VALUES (?,?,?,?,?)",
                 (*key, "pending"),
             )
         except sqlite3.IntegrityError:
-            run_state_task(selected.room, selected.slot, "duplicate", "本机已有提交记录，未重复提交")
-            return "duplicate", "此账户当天该房间时段已有提交记录，已防止重复预约。请查看 My Bookings。"
-        if report:
-            report("已写入防重复提交记录。", detail=True)
-        if stopped():
-            db.execute("DELETE FROM attempts WHERE account=? AND day=? AND room=? AND slot=?", key)
-            run_state_task(selected.room, selected.slot, "stopped", "已停止，未提交")
-            return "skip", "任务已停止，未提交。"
-        try:
-            if report:
-                report("开始提交预约。")
-            if due is None:
-                state, message = portal.submit(selected, day, page)
-            else:
-                run_state_task(selected.room, selected.slot, "submitting", "已发送，等待学校确认", day)
-                state, message = portal.submit(selected, day, page, due=due)
-        except RequestStopped:
-            state, message = "unknown", "已停止等待学校确认，请查看 My Bookings 核实结果。"
-        except TimeoutError:
-            state, message = (
-                "unknown", "等待学校确认超时，请查看 My Bookings。"
-            )
-        except Exception:
-            state, message = "unknown", "提交后未能确认结果，已禁止自动重发，请查看 My Bookings。"
-        db.execute(
-            "UPDATE attempts SET state=? WHERE account=? AND day=? AND room=? AND slot=?",
-            (state, *key),
-        )
-        if report:
-            report("已保存本次提交状态。", detail=True)
-        run_state_task(selected.room, selected.slot, state or "unknown", message[:80], day)
-        return state, f"{selected.describe(day)}。{message}"
+            db.commit()
+            return None, ("duplicate", "此账户当天该房间时段已有提交记录，已防止重复预约。请查看 My Bookings。")
+        db.commit()
+        return AttemptClaim(path, key, selected, day), None
     finally:
         db.close()
+
+
+def finish_attempt(claim, send, report, gate=None):
+    try:
+        state, message = send()
+    except SubmissionWindowClosed:
+        claim.release()
+        return "skip", "已超出本次直订的提交时间，未提交。"
+    except RequestStopped:
+        state, message = "unknown", "已停止等待学校确认，请查看 My Bookings 核实结果。"
+    except TimeoutError:
+        state, message = "unknown", "等待学校确认超时，请查看 My Bookings。"
+    except Exception:
+        state, message = "unknown", "提交后未能确认结果，已禁止自动重发，请查看 My Bookings。"
+    if gate is not None and not gate.fired:
+        claim.release()
+        return "skip", "已取消尚未放行的预约，未提交。"
+    claim.finish(state)
+    if report:
+        report("已保存本次提交状态。", detail=True)
+    return state, f"{claim.selected.describe(claim.day)}。{message}"
 
 
 def _migrate_attempts_table(db):
@@ -996,7 +1191,7 @@ class DirectBatch:
             raise BookingError("请至少选择一条任务，每条须指定具体房间和时段。")
         # 允许同一目标日期安排多条任务（不同房间/时段并行提交），
         # 仅禁止“日期+房间+时段”完全相同的重复任务。
-        if len({(plan.offset, plan.room, plan.slot, plan.cascade) for plan in self.plans}) != len(self.plans):
+        if len({(plan.offset, plan.room, plan.slot) for plan in self.plans}) != len(self.plans):
             raise BookingError("存在完全相同的预约任务（同一日期、房间、时段），请去重。")
         if len({plan.trigger for plan in self.plans}) != 1:
             raise BookingError("批量任务须使用同一触发时间。")
@@ -1006,23 +1201,29 @@ class DirectBatch:
             return tuple(pool.map(action, inputs))
 
 
-def schedule(plan, stop, action, report, clock=now, first_run=None, prepare=None):
+def schedule(plan, stop, action, report, clock=now, first_run=None, prepare=None,
+             counter=None, discard=None):
     """Daily wall-clock trigger, independent of computer timezone and DST."""
     due = first_run or plan.next_run(clock())
     refresh_at = clock()
     retried = False
     prepared = False
     renewal_paused = False
-    lead = DIRECT_PREP_SECONDS if plan.direct_booking else WARMUP_SECONDS
+    lead = WARMUP_SECONDS
+    if counter is None and clock is now:
+        counter = perf_counter_ns
     while not stop.is_set():
         current = clock()
         left = (due - current).total_seconds()
         if left <= 0:
             if left >= -GRACE:
-                run_state_phase("submitting")
+                if stop.is_set():
+                    return
                 if action(plan.target(due), True) == "authenticated":
                     renewal_paused = False
             else:
+                if discard:
+                    discard()
                 report("已错过触发点超过 5 分钟，跳过本次。")
             due = plan.next_run(max(clock(), due + timedelta(seconds=1)))
             refresh_at = clock() + RENEW_INTERVAL
@@ -1050,7 +1251,13 @@ def schedule(plan, stop, action, report, clock=now, first_run=None, prepare=None
                     prepare(left - 0.5, due)
                 continue
             left -= lead
-        stop.wait(min(left, 10))
+            stop.wait(min(left, 10))
+        elif counter is None:
+            stop.wait(min(left, 10))
+        elif left > TRIGGER_SPIN_SECONDS:
+            stop.wait(min(left - TRIGGER_SPIN_SECONDS, 10))
+        elif not wait_for_trigger(due, stop, clock, counter):
+            return
 
 
 # --------------------------------------------------------------------------

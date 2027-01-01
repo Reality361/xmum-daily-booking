@@ -194,11 +194,6 @@ class SimpleGUI:
         self.inputs = []
         self.after_id = None
         plan = b.Plan(refresh=True)
-        if self.config.exists():
-            try:
-                plan = b.Plan(**json.loads(self.config.read_text(encoding="utf-8")))
-            except Exception:
-                messagebox.showwarning("配置无法读取", "已显示默认选项，请核实并保存后再启动。")
         root.title("XMUM SuperFastBook 3.8  ·  最快的 XMUM 图书馆预订器")
         root.configure(bg="#f3f6f9")
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -381,6 +376,7 @@ class SimpleGUI:
         button(actions, "仅检查，不提交", lambda: self.launch(False))
         button(actions, "验证续期 65 分钟", lambda: self.launch(False, True))
         button(actions, "保存设置", self.save)
+        button(actions, "载入设置", self.load)
         button(actions, "预约配置", self.show_status, lock=False)
         # 配置文件夹菜单：打开 / 更改位置 / 恢复默认
         folder_btn = ttk.Menubutton(actions, text="配置文件夹")
@@ -460,6 +456,27 @@ class SimpleGUI:
             return plan
         except (ValueError, KeyError, b.BookingError, OSError) as exc:
             messagebox.showerror("请检查设置", str(exc))
+
+    def load(self):
+        try:
+            plan = b.Plan(**json.loads(self.config.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            messagebox.showinfo("载入设置", "本机还没有保存的设置。", parent=self.root)
+            return
+        except (ValueError, TypeError, b.BookingError, OSError):
+            messagebox.showwarning("载入设置", "无法读取保存的设置。", parent=self.root)
+            return
+        self.room.set(next(name for name, key in ROOM_CHOICES.items() if key == plan.room))
+        self.slot.set(plan.slot)
+        self.backup_slot.set(plan.backup_slot or NO_BACKUP)
+        self.offset.set(DAYS[plan.offset])
+        self.trigger.set(plan.trigger)
+        self.refresh.set(plan.refresh)
+        self.direct_submit.set(plan.direct_submit)
+        self.all_slots.set(plan.all_slots)
+        self.search_order.set(next(label for label, order in SEARCH_ORDERS.items() if order == plan.search_order))
+        self.backup_rooms.set(next(label for label, scope in BACKUP_ROOMS.items() if scope == plan.backup_rooms))
+        self.report("已载入设置。")
 
     def paste(self):
         raw = simpledialog.askstring(
@@ -742,8 +759,10 @@ class SimpleGUI:
                     plan=plan, immediate_day=day,
                 )
             return
-        plan = self.save()
-        if not plan:
+        try:
+            plan = self.plan()
+        except (ValueError, KeyError, b.BookingError) as exc:
+            messagebox.showerror("请检查设置", str(exc))
             return
         if live:
             due = plan.next_run(b.now())
@@ -752,7 +771,7 @@ class SimpleGUI:
                 return
             if plan.direct_booking:
                 summary = b.Selection(plan.room, plan.slot).describe(plan.target(due))
-                details = "\n到点直接提交首选一次。请提前至少 30 秒启动，让程序准备会话。"
+                details = "\n到点直接提交首选一次。建议提前两分钟启动，让程序准备会话。"
             else:
                 summary = plan.describe(plan.target(due))
                 details = ""
@@ -792,8 +811,6 @@ class SimpleGUI:
         saved_rows = [{"offset": primary_offset, "room": primary_room,
                        "slot": primary_slot, "cascade": True}]
         parallel = limit
-        profiles = b.load_parallel_profiles(self.folder)
-        active_name = ""  # 当前界面内容对应的配置名，空=未命名（未载入任何方案）
 
         def clean_rows(rows_in):
             if not isinstance(rows_in, list):
@@ -918,7 +935,6 @@ class SimpleGUI:
             del_btn.configure(state="normal" if names else "disabled")
 
         def do_save():
-            nonlocal active_name
             name = profile_name.get().strip()
             if not name:
                 messagebox.showinfo("保存配置", "请先输入配置名称。", parent=window)
@@ -942,7 +958,6 @@ class SimpleGUI:
                 csv_path = b.export_profiles_csv(self.folder, all_profs)
             except Exception:  # noqa: BLE001  CSV 同步失败不影响保存结果
                 csv_path = ""
-            active_name = name
             refresh_profile_list(keep=name)
             if csv_path:
                 self.report(f"并行配置已保存：{name}（{len(rows)} 条任务），已同步 CSV")
@@ -950,7 +965,6 @@ class SimpleGUI:
                 self.report(f"并行配置已保存：{name}（{len(rows)} 条任务），CSV 同步失败")
 
         def do_load(name=None):
-            nonlocal active_name
             name = name if name is not None else profile_name.get().strip()
             profs = b.load_parallel_profiles(self.folder)
             if name not in profs:
@@ -968,7 +982,6 @@ class SimpleGUI:
             p = profs[name].get("parallel")
             if isinstance(p, int) and 1 <= p <= limit:
                 parallel.set(str(p))
-            active_name = name
             profile_name.set(name)
             self.report(f"已载入并行配置：{name}（{len(rows)} 条任务）")
 
@@ -1046,7 +1059,7 @@ class SimpleGUI:
         bar = ttk.Frame(panel)
         bar.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(10, 0))
         ttk.Label(bar, text="配置方案").pack(side="left")
-        profile_name = tk.StringVar(window, value=active_name)
+        profile_name = tk.StringVar(window)
         profile_box = ttk.Combobox(bar, textvariable=profile_name, width=18)
         profile_box.pack(side="left", padx=6)
         protect_combobox(profile_box, profile_name)
@@ -1064,7 +1077,7 @@ class SimpleGUI:
                    command=do_import_csv).pack(side="left", padx=(6, 0))
         ttk.Label(bar, text="  打开为默认值；点「载入」读取已存方案，点「保存配置」写入",
                   foreground="gray").pack(side="left", padx=(10, 0))
-        refresh_profile_list(keep=active_name)
+        refresh_profile_list()
 
         def start():
             if self.busy:
@@ -1113,25 +1126,6 @@ class SimpleGUI:
             if self.busy or due < b.now():
                 messagebox.showinfo("请重新确认", "当前有其他工作，或预定触发时间已过。", parent=window)
                 return
-            try:
-                # 纯显式：启动不再自动写 parallel.json，也不再造“上次使用”。
-                # 只有用户确实载入过某个命名方案（active_name）时，才把本次
-                # 实际参数回写到该方案并同步 CSV；未命名启动则完全不落盘。
-                if active_name and active_name != "上次使用":
-                    rows = [
-                        {"offset": plan.offset, "room": plan.room, "slot": plan.slot,
-                         "cascade": plan.cascade} for plan in plans
-                    ]
-                    b.save_parallel_profile(self.folder, active_name, rows, batch.parallel)
-                    try:
-                        b.export_profiles_csv(self.folder, b.load_parallel_profiles(self.folder))
-                    except Exception:  # noqa: BLE001
-                        pass
-                b.atomic(self.config, json.dumps(
-                    asdict(self.plan()), indent=2
-                ).encode("utf-8"))
-            except (OSError, ValueError, KeyError, b.BookingError):
-                self.report("并行预约使用已确认的设置，部分界面设置未能保存。")
             window.destroy()
             self.begin("并行定时预约", self.batch_worker, batch, due, live=True, plan=plans[0])
             b.run_state_reset("batch", plans, due, batch.parallel)
@@ -1152,62 +1146,132 @@ class SimpleGUI:
 
     def batch_worker(self, batch, due):
         driver = batch.plans[0]
-        prepared = ()
+        prepared = []
         verified_page = None
         prepared_for = None
+        dispatch = None
 
         def close_prepared():
-            nonlocal prepared
-            for _, portal in prepared:
-                portal.close()
-            prepared = ()
+            nonlocal dispatch
+            if dispatch:
+                dispatch.close()
+                dispatch = None
+            for _, portal, job in prepared:
+                try:
+                    job.claim.release()
+                except b.sqlite3.Error:
+                    self.report("未能清除本次尚未发送的防重记录，请查看预约记录。")
+                finally:
+                    portal.close()
+            prepared.clear()
+            self.run_id = None
+
+        def send(item, gate):
+            plan, portal, job = item
+            try:
+                state, message = job.run(gate, portal.report)
+                if not gate.fired:
+                    return state
+                self.report(message)
+                if (state not in b.SETTLED_STATES and plan.cascade
+                        and len(plan.cascade_groups) > 1 and not self.stop.is_set()):
+                    target = plan.target(job.due)
+                    c_state, c_msg, tried = b.run_cascade(
+                        portal, self.folder, plan, target, verified_page, self.stop.is_set,
+                        portal.report, due=job.due, limit=b.CASCADE_MAX_TARGETS,
+                        budget=b.CASCADE_BUDGET_SECONDS,
+                    )
+                    portal.report(f"兜底结束：{c_state}。{c_msg}")
+                    if c_state in b.SETTLED_STATES or tried:
+                        state = c_state
+                return state
+            except (b.BookingError, OSError, b.sqlite3.Error) as exc:
+                portal.report(f"操作中断（{type(exc).__name__}），请查看预约记录。")
+                return "unknown"
 
         def prepare(timeout, trigger):
-            nonlocal prepared, verified_page, prepared_for
+            nonlocal verified_page, prepared_for, dispatch
             close_prepared()
-            verified_page = prepared_for = None
-            b.run_state_phase("preparing")
-            deadline = trigger - timedelta(seconds=0.1)
-            with_portal = None
+            self.run_id = uuid4().hex[:8]
+            deadline = trigger - timedelta(seconds=0.5)
+            verifier = None
             try:
-                with_portal = b.Portal(self.vault, stop=self.stop, report=self.report)
-                page = with_portal.page(b.now().date(), timeout=timeout)
-                cookies = with_portal.cookies
-                referer = with_portal.referer
-            except (b.BookingError, OSError, b.http.client.HTTPException) as exc:
-                self.report(f"并行预约会话准备失败（{type(exc).__name__}）。")
-                if isinstance(exc, b.LoginError):
-                    self.events.put(("auth", "请重新登录"))
-                return
-            finally:
-                if with_portal:
-                    with_portal.close()
-            if self.stop.wait(max(0, (trigger - b.now()).total_seconds() - 8)):
-                return
-
-            def connect(plan):
-                portal = None
-                try:
+                verifier = b.Portal(self.vault, stop=self.stop, report=self.report)
+                verifier.warm_up(min(timeout, 12))
+                remaining = (deadline - b.now()).total_seconds()
+                if remaining <= 0:
+                    return
+                verified_page = verifier.page(b.now().date(), timeout=min(remaining, b.PAGE_TIMEOUT))
+                self.report_clock_offset(verifier)
+                for plan in batch.plans:
                     if self.stop.is_set() or b.now() >= deadline:
-                        return None
-                    portal = b.Portal(self.vault, cookies, stop=self.stop, save_session=False)
-                    portal.referer = referer
-                    portal.warm_up(max(0, (deadline - b.now()).total_seconds()))
-                    return plan, portal
-                except (b.BookingError, OSError, b.http.client.HTTPException) as exc:
-                    if portal:
-                        portal.close()
-                    self.report(f"{plan.describe(plan.target(trigger))}：预连接失败（{type(exc).__name__}）。")
-                    return None
+                        break
+                    portal = verifier if not prepared else b.Portal(
+                        self.vault, verifier.cookies, stop=self.stop, save_session=False,
+                        context=verifier.context,
+                    )
+                    portal.referer = verifier.referer
+                    portal.save_session = False
+                    label = plan.describe(plan.target(trigger))
 
-            prepared = tuple(item for item in batch.run(connect, batch.plans) if item)
-            verified_page, prepared_for = page, trigger
-            self.report(f"并行预约已准备 {len(prepared)}/{len(batch.plans)} 条。")
-            for item in prepared:
-                b.run_state_task(item[0].room, item[0].slot, "prepared", "会话已预连接")
-            for item in batch.plans:
-                if item not in [i[0] for i in prepared]:
-                    b.run_state_task(item.room, item.slot, "failed", "预连接失败")
+                    def log(message, *, detail=False, label=label):
+                        self.report(f"{label} · {message}", detail=detail)
+
+                    portal.report = log
+                    try:
+                        job, result = b.prepare_direct(portal, self.folder, plan, trigger, verified_page)
+                    except Exception:
+                        if portal is not verifier:
+                            portal.close()
+                        raise
+                    if job is None:
+                        log(result[1])
+                        if portal is not verifier:
+                            portal.close()
+                        continue
+                    prepared.append((plan, portal, job))
+                if not prepared:
+                    return
+
+                def warm(item, *, final=False):
+                    _, portal, _ = item
+                    remaining = (deadline - b.now()).total_seconds()
+                    if remaining <= 0 or self.stop.is_set():
+                        return False
+                    try:
+                        portal.warm_up(min(remaining, 12), check_idle=final)
+                        return True
+                    except (b.BookingError, OSError, b.http.client.HTTPException):
+                        if final and not self.stop.is_set():
+                            portal.report("预连接失败，本次未提交。")
+                        return False
+
+                first_wave = prepared[:batch.parallel]
+                batch.run(warm, first_wave)
+                if self.stop.wait(max(0, (trigger - b.now()).total_seconds()
+                                      - b.FINAL_WARMUP_SECONDS)):
+                    return
+                ready = batch.run(lambda item: warm(item, final=True), first_wave)
+                for item, connected in zip(first_wave, ready):
+                    if not connected:
+                        item[2].claim.release()
+                        item[1].close()
+                        prepared.remove(item)
+                if not prepared or self.stop.is_set():
+                    return
+                prepared_for = trigger
+                self.report(f"并行预约已准备 {len(prepared)}/{len(batch.plans)} 条，并发上限 {batch.parallel}。")
+                dispatch = b.ScheduledDispatch(send, prepared, batch.parallel)
+            except (b.BookingError, OSError, b.http.client.HTTPException, b.sqlite3.Error) as exc:
+                if not self.stop.is_set():
+                    self.report(f"并行预约会话准备失败（{type(exc).__name__}）。")
+                    if isinstance(exc, b.LoginError):
+                        self.events.put(("auth", "请重新登录"))
+            finally:
+                if verifier and not any(portal is verifier for _, portal, _ in prepared):
+                    verifier.close()
+                if dispatch is None:
+                    close_prepared()
 
         def action(day, submit):
             if not submit:
@@ -1223,49 +1287,15 @@ class SimpleGUI:
                 except (b.BookingError, OSError, b.http.client.HTTPException):
                     return "network"
                 return
-            if not prepared or driver.target(prepared_for) != day:
-                self.report("本次并行预约未完成准备，未提交。")
+            if dispatch is None or driver.target(prepared_for) != day:
+                self.report("本次并行预约没有可发送的预备任务。")
                 close_prepared()
                 return
 
-            def send(item):
-                plan, portal = item
-                target = plan.target(prepared_for)
-                label = plan.describe(target)
-
-                def log(message, *, detail=False):
-                    self.report(f"{label} · {message}", detail=detail)
-
-                portal.report = log
-                try:
-                    state, message = b.execute_direct(
-                        portal, self.folder, plan, prepared_for, verified_page, self.stop.is_set, log,
-                    )
-                    self.report(message)
-                    # 主任务未订到 → 按主窗口的备选房间/遍历时段串行兜底，直到订到
-                    if state not in b.SETTLED_STATES and plan.cascade and len(plan.cascade_groups) > 1:
-                        c_state, c_msg, tried = b.run_cascade(
-                            portal, self.folder, plan, target, verified_page, self.stop.is_set, log,
-                            due=prepared_for, limit=b.CASCADE_MAX_TARGETS,
-                            budget=b.CASCADE_BUDGET_SECONDS,
-                        )
-                        self.report(f"兜底结束（{label}）：{c_state}。{c_msg}")
-                        if c_state in b.SETTLED_STATES:
-                            state = c_state
-                        elif tried:
-                            state = c_state
-                    return state
-                except (b.BookingError, OSError, b.sqlite3.Error) as exc:
-                    log(f"操作中断（{type(exc).__name__}），请查看预约记录。")
-                    return "unknown"
-
-            self.run_id = uuid4().hex[:8]
             try:
-                self.report(f"开始并行提交 {len(prepared)} 条预约，并发上限 {batch.parallel}。")
-                b.run_state_phase("submitting")
-                results = batch.run(send, prepared)
+                results = dispatch.fire()
                 valid = [
-                    portal for (_, portal), state in zip(prepared, results)
+                    portal for (_, portal, _), state in zip(prepared, results)
                     if state in ("success", "rejected") and portal.session_updated_at is not None
                 ]
                 if valid:
@@ -1276,18 +1306,16 @@ class SimpleGUI:
                 if "unknown" in results:
                     self.events.put(("auth", "有预约待核实，请查看我的预约"))
                 self.report(f"并行预约结束：学校确认成功 {results.count('success')}/{len(batch.plans)} 条。")
-                b.run_state_phase("waiting")
                 if any(state in ("success", "rejected") for state in results):
                     return "authenticated"
             finally:
                 close_prepared()
-                self.run_id = None
-                b.run_state_phase("waiting")
 
         try:
             if self.vault.path.exists() or self.connect_login():
-                b.schedule(driver, self.stop, action, self.report, first_run=due, prepare=prepare)
-        except (b.BookingError, OSError) as exc:
+                b.schedule(driver, self.stop, action, self.report, first_run=due, prepare=prepare,
+                           discard=close_prepared)
+        except (b.BookingError, OSError, b.sqlite3.Error) as exc:
             self.report(f"并行预约已结束。{str(exc) if isinstance(exc, b.BookingError) else '无法读写本机数据。'}")
         finally:
             close_prepared()
@@ -1352,6 +1380,11 @@ class SimpleGUI:
         self.events.put(("renew_at", b.now() + b.RENEW_INTERVAL))
         return True
 
+    def report_clock_offset(self, portal):
+        if portal.clock_offset is not None:
+            low, high = portal.clock_offset
+            self.report(f"HTTP Date 估计服务端时钟偏差 {low:+.2f} 至 {high:+.2f} 秒。", detail=True)
+
     def probe(self, day):
         portal = b.Portal(self.vault, stop=self.stop, report=self.report)
         try:
@@ -1383,36 +1416,63 @@ class SimpleGUI:
 
     def worker(self, plan, live, due, watch=False, immediate_day=None):
         prepared = None
+        job = None
+        dispatch = None
+        direct_result = None
 
-        def prepare(timeout, trigger):
-            nonlocal prepared
+        def close_prepared():
+            nonlocal prepared, job, dispatch, direct_result
+            if dispatch:
+                dispatch.close()
+                dispatch = None
+            if job:
+                try:
+                    job.claim.release()
+                except b.sqlite3.Error:
+                    self.report("未能清除本次尚未发送的防重记录，请查看预约记录。")
+                job = None
             if prepared:
                 prepared[0].close()
                 prepared = None
-            portal = None
+            direct_result = None
+
+        def prepare(timeout, trigger):
+            nonlocal prepared, job, dispatch, direct_result
+            close_prepared()
+            deadline = trigger - timedelta(seconds=0.5)
+            page = None
             try:
                 portal = b.Portal(self.vault, stop=self.stop, report=self.report)
-                page = None
+                prepared = (portal, trigger)
+                portal.warm_up(min(timeout, 12))
                 if plan.direct_booking:
                     self.report("正在提前验证会话，准备到点直订。")
-                    page = portal.page(b.now().date(), timeout=timeout)
-                    # Open a fresh connection near the trigger to avoid an idle keep-alive expiring.
-                    portal.close()
-                    remaining = (trigger - b.now()).total_seconds()
-                    if self.stop.wait(max(0, remaining - 8)):
-                        return
-                    remaining = (trigger - b.now()).total_seconds() - 0.1
+                    remaining = (deadline - b.now()).total_seconds()
                     if remaining <= 0:
                         return
-                    portal.warm_up(remaining)
+                    page = portal.page(b.now().date(), timeout=min(remaining, b.PAGE_TIMEOUT))
+                    self.report_clock_offset(portal)
+                if self.stop.wait(max(0, (trigger - b.now()).total_seconds()
+                                      - b.FINAL_WARMUP_SECONDS)):
+                    return
+                remaining = (deadline - b.now()).total_seconds()
+                if remaining <= 0:
+                    return
+                portal.warm_up(remaining, check_idle=True)
+                if not plan.direct_booking:
+                    self.report("预约查询连接已准备。")
+                    return
+                job, direct_result = b.prepare_direct(
+                    portal, self.folder, plan, trigger, page, daily_once=True,
+                )
+                if job is not None:
+                    self.run_id = uuid4().hex[:8]
                     self.report("直订会话和连接已准备，等待触发点。")
-                else:
-                    portal.warm_up(timeout)
-                    self.report("已建立预约预连接。")
-                prepared = (portal, trigger, page)
-            except (b.BookingError, OSError, b.http.client.HTTPException) as exc:
-                if portal:
-                    portal.close()
+                    dispatch = b.ScheduledDispatch(
+                        lambda item, gate: item.run(gate, self.report), (job,),
+                    )
+            except (b.BookingError, OSError, b.http.client.HTTPException, b.sqlite3.Error) as exc:
+                close_prepared()
                 if not self.stop.is_set():
                     if plan.direct_booking:
                         self.report("直订准备未完成。" + (str(exc) if isinstance(exc, b.LoginError) else ""))
@@ -1420,6 +1480,19 @@ class SimpleGUI:
                             self.events.put(("auth", "请重新登录"))
                     else:
                         self.report("预连接未建立，到点后直接查询。")
+
+        def report_result(portal, state, message, submit):
+            self.report(message)
+            if portal.note:
+                self.report(portal.note)
+                if state != "unknown":
+                    self.events.put(("renew_at", b.now() + b.RENEW_INTERVAL))
+            if state == "unknown":
+                self.events.put(("auth", "结果待核实，请查看我的预约"))
+            elif not submit:
+                self.events.put(("auth", "已验证登录"))
+            if state != "unknown" and portal.note:
+                return "authenticated"
 
         def request(day, submit):
             nonlocal prepared
@@ -1434,46 +1507,21 @@ class SimpleGUI:
                     self.report("登录有效。" + note)
                     self.events.put(("auth", "已验证登录"))
                     return
-                direct = submit and immediate_day is None and plan.direct_booking
-                if direct:
-                    if not prepared:
-                        self.report("未能提前验证会话，本次未提交。")
-                        return
-                    self.report(f"到点直订 {b.Selection(plan.room, plan.slot).describe(day)}。")
-                elif submit:
+                if submit:
                     source = "立即预约" if immediate_day is not None else "定时预约"
                     self.report(f"{source}，正在查空位  {plan.describe(day)}")
                 else:
                     self.report(f"只读检查  {plan.describe(day)}")
                 if submit and prepared:
-                    portal, trigger, page = prepared
+                    portal, _ = prepared
                     prepared = None
                 else:
                     portal = b.Portal(self.vault, stop=self.stop, report=self.report)
-                if direct:
-                    if day != plan.target(trigger):
-                        self.report("准备的会话与当次触发不匹配，本次未提交。")
-                        return
-                    state, msg = b.execute_direct(
-                        portal, self.folder, plan, trigger, page, self.stop.is_set, self.report,
-                        daily_once=True,
-                    )
-                else:
-                    state, msg = b.execute(
-                        portal, self.folder, plan, day, submit, self.stop.is_set,
-                        wait=self.stop.wait, report=self.report,
-                    )
-                self.report(msg)
-                if portal.note:
-                    self.report(portal.note)
-                    if state != "unknown":
-                        self.events.put(("renew_at", b.now() + b.RENEW_INTERVAL))
-                if state == "unknown":
-                    self.events.put(("auth", "结果待核实，请查看我的预约"))
-                elif not submit:
-                    self.events.put(("auth", "已验证登录"))
-                if state != "unknown" and portal.note:
-                    return "authenticated"
+                state, message = b.execute(
+                    portal, self.folder, plan, day, submit, self.stop.is_set,
+                    wait=self.stop.wait, report=self.report,
+                )
+                return report_result(portal, state, message, submit)
             except b.LoginError:
                 raise
             except b.RequestStopped:
@@ -1493,6 +1541,19 @@ class SimpleGUI:
                     portal.close()
 
         def action(day, submit):
+            if submit and immediate_day is None and plan.direct_booking:
+                try:
+                    if dispatch and plan.target(prepared[1]) == day:
+                        (state, message), = dispatch.fire()
+                        return report_result(prepared[0], state, message, True)
+                    if direct_result:
+                        self.report(direct_result[1])
+                    else:
+                        self.report("未能提前准备直订，本次未提交。")
+                finally:
+                    close_prepared()
+                    self.run_id = None
+                return
             self.run_id = uuid4().hex[:8]
             task = "预约" if submit else "登录检查" if live else "只读查询"
             self.report(f"{task}开始 · 目标日期 {day}。")
@@ -1533,7 +1594,8 @@ class SimpleGUI:
             elif live:
                 if not self.vault.path.exists() and not self.connect_login():
                     return
-                b.schedule(plan, self.stop, action, self.report, first_run=due, prepare=prepare)
+                b.schedule(plan, self.stop, action, self.report, first_run=due, prepare=prepare,
+                           discard=close_prepared)
             else:
                 action(plan.target(b.now()), False)
         except b.RequestStopped:
@@ -1546,8 +1608,7 @@ class SimpleGUI:
         except Exception as exc:
             self.report(f"操作未完成（{type(exc).__name__}）。请检查连接。")
         finally:
-            if prepared:
-                prepared[0].close()
+            close_prepared()
             self.events.put(("done", None))
 
     def cancel_run(self):
@@ -1646,10 +1707,14 @@ if __name__ == "__main__":
         root.withdraw()
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
+            saved = b.Plan(room="15", refresh=True)
+            (folder / "plan.json").write_text(json.dumps(asdict(saved)), encoding="utf-8")
             app = SimpleGUI(root, folder)
             app.vault.save({b.SESSION: "offline-test"})
             assert app.vault.load()[b.SESSION] == "offline-test"
             assert app.plan() == b.Plan(refresh=True) and len(NAMES) == 43
+            app.load()
+            assert app.plan() == saved
             app.backup_rooms.set("同类其他房间")
             app.all_slots.set(True)
             assert app.plan().backup_rooms == b.SAME_TYPE
