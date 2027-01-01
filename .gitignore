@@ -5,6 +5,7 @@ venv/
 build/
 dist/
 *.spec
+!XMUMSuperFastBook.spec
 *.exe
 *.log
 plan.json

@@ -1703,6 +1703,9 @@ if __name__ == "__main__":
     root = tk.Tk()
     if "--self-test" in sys.argv:
         import tempfile
+        import websocket
+
+        assert callable(websocket.create_connection)
 
         root.withdraw()
         with tempfile.TemporaryDirectory() as tmp:

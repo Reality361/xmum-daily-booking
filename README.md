@@ -232,11 +232,13 @@ pip install -r requirements.txt   # 若无该文件，依赖为标准库 + tkint
 python simple_gui_booking.py
 ```
 
-构建 EXE（PyInstaller，示例）：
-```bash
-pyinstaller --noconsole --onefile --name XMUMDailyBooking simple_gui_booking.py
+在 Windows 项目目录构建单文件 EXE：
+```powershell
+python -m pip install -r requirements.txt
+python -m PyInstaller --clean XMUMSuperFastBook.spec
+Start-Process -FilePath .\dist\XMUMSuperFastBook-3.8.exe -ArgumentList '--self-test' -Wait -PassThru
 ```
-> 如需 EXE 文件名带版本，可改 `--name XMUMDailyBooking-3.8`。默认配置仍存到 EXE 旁的 `XMUMDailyBookingData/`。
+产物为 `dist/XMUMSuperFastBook-3.8.exe`。构建配置会将 `rooms.json` 打包进 EXE。自测退出码为 0 表示通过。默认配置仍存到 EXE 旁的 `XMUMDailyBookingData/`。
 
 ---
 
