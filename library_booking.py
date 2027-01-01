@@ -685,7 +685,7 @@ class Portal:
     def request(self, method, path, data=None, referer=None, timeout=PAGE_TIMEOUT, due=None):
         headers = {
             "Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()),
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XMUMDailyBooking/3.8",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) XMUMSuperFastBook/3.8",
             "Accept": "text/html,application/xhtml+xml",
             "Accept-Encoding": "gzip",
             "Cache-Control": "no-cache",

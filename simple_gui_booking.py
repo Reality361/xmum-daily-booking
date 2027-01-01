@@ -1,4 +1,4 @@
-"""Windows GUI for XMUM Daily Booking. No network access until user action."""
+"""Windows GUI for XMUM SuperFastBook - Fastest XMUM Library Room Booking. No network access until user action."""
 
 import json
 import os
@@ -199,7 +199,7 @@ class SimpleGUI:
                 plan = b.Plan(**json.loads(self.config.read_text(encoding="utf-8")))
             except Exception:
                 messagebox.showwarning("配置无法读取", "已显示默认选项，请核实并保存后再启动。")
-        root.title("XMUM  ·  图书馆每日预约 3.8")
+        root.title("XMUM SuperFastBook 3.8  ·  最快的 XMUM 图书馆预订器")
         root.configure(bg="#f3f6f9")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.columnconfigure(0, weight=1)
@@ -240,11 +240,18 @@ class SimpleGUI:
         self.clock = tk.StringVar()
         tk.Label(
             header,
-            text="图书馆每日预约",
-            font=("Microsoft YaHei UI", 16, "bold"),
+            text="XMUM SuperFastBook",
+            font=("Microsoft YaHei UI", 17, "bold"),
             fg="white",
             bg="#152f42",
         ).pack(side="left")
+        tk.Label(
+            header,
+            text="最快的 XMUM 图书馆预约器",
+            font=("Microsoft YaHei UI", 9),
+            fg="#87e6d1",
+            bg="#152f42",
+        ).pack(side="left", padx=(8, 0))
         tk.Label(header, textvariable=self.state, bg="#152f42", fg="#87e6d1").pack(
             side="left", padx=18
         )
