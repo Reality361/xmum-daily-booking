@@ -87,7 +87,6 @@
 | 仅检查，不提交 | 只读演练，不发写请求 |
 | 验证续期 65 分钟 | 检查会话续期逻辑 |
 | 保存设置 | 保存当前配置为 plan.json |
-| 载入设置 | 读取已保存的单条配置并填入主窗口 |
 | 预约配置 | 查看当前进行中的预订**配置**（非实时进度） |
 | 配置文件夹 ▾ | 打开 / 更改 / 恢复默认 存储位置 |
 | 使用说明 | 帮助 |
@@ -117,7 +116,7 @@
 - **失败后备选**（每行可勾，默认开）：该行主目标没订到时进入兜底级联。
 - **配置方案栏**：方案下拉、保存配置、载入、删除、刷新列表、导出CSV、导入CSV。
 
-并行面板按 `(日期偏移, 房间, 时段)` 判重。同一目标日的不同房间或时段可并行。
+并行模式去重粒度为 `(房间, 时段)`：同一天不同房间/时段可并行，完全相同的任务会被判重复。
 
 ---
 
@@ -166,7 +165,7 @@ CSV 列：`profile, parallel, date, room, slot, cascade`（一行一任务，`pa
 | 更改存储位置… | 选新目录 → 可选把现有配置复制过去（同名不覆盖）→ 切换并写指针 |
 | 恢复默认位置 | 删除指针，回到默认目录（不删自定义目录文件） |
 
-**纯显式原则**：主窗口用默认值，打开并行窗口时用当前主窗口选项填入首条任务。通过“保存设置 / 载入设置”管理单条配置，通过并行面板的“保存配置 / 载入”管理命名方案。
+**纯显式原则**：打开并行窗口**不再**自动读历史覆盖输入；启动也**不再**自动写 `parallel.json` / “上次使用”。只有你点“保存/载入”才读写方案。
 
 存储的文件：
 
@@ -202,25 +201,22 @@ CSV 列：`profile, parallel, date, room, slot, cascade`（一行一任务，`pa
 
 - **提交热路径零状态写入**：早期版本会在提交/调度中反复加锁写实时状态；现已改为“只登记一次配置”，状态窗口仅手动刷新。
 - **兜底串行、主任务并发并行**：兜底不与主任务抢同一空位，也不拖慢主请求。
-- **预连接及复用**：触发前约两分钟建立 TCP/TLS 连接并验证直订会话。最后约五秒检查闲置连接，发现已失效时重新建立。并行任务按并发上限预热首批连接，后续任务等候空出的线程。
-- **精确触发**：离触发点约 100 毫秒结束粗粒度等待，用单调计时器对齐本机 UTC+8 触发时刻。日志中的 HTTP `Date` 偏差是估计区间，可能反映代理时钟，供校时参考。
-- **直订防重提前落盘**：触发前写入一次防重预留、编码 POST，并准备发送线程。主动停止会释放明确尚未发送的预留。进程异常退出时，SQLite 可能保留待核实记录，以防重复提交。
-- **计时**：查询和提交分别记录建连、响应头与正文耗时。提交日志另记本机写入请求与预定触发点的偏差。
+- **预连接/会话复用**：直订模式到点前预热会话，减少到点握手耗时。
 - **取舍**：默认 `MAX_PARALLEL_BOOKINGS` 保守值，避免触发学校限流；并发不是越高越好。
 
 ---
 
 ## 文件清单
 
-| 文件 | 说明 |
-|---|---|
-| library_booking.py | 预约引擎：请求、防重、并行调度、兜底、配置存储 |
-| simple_gui_booking.py | Tkinter GUI：主窗口、并行面板、配置方案、存储路径菜单 |
-| browser_login.py | 浏览器登录取 Cookie（临时 Edge 窗口） |
-| test_booking.py | 单元测试（同日并行/每日防重/兜底展开/CSV 往返等） |
-| rooms.json | 房间号映射 |
-| docs/windows-desktop.png | 主窗口界面截图（README 配图） |
-| README.md | 本说明 |
+| 文件 | 说明 | 本轮是否改动 |
+|---|---|---|
+| library_booking.py | 预约引擎：请求、防重、并行调度、兜底、配置存储 | 是 |
+| simple_gui_booking.py | Tkinter GUI：主窗口、并行面板、配置方案、存储路径菜单 | 是 |
+| browser_login.py | 浏览器登录取 Cookie（临时 Edge 窗口） | 否（原样保留） |
+| test_booking.py | 单元测试（同日并行/每日防重/兜底展开/CSV 往返等） | 是 |
+| rooms.json | 房间号映射 | 数据文件 |
+| docs/windows-desktop.png | 主窗口界面截图（README 配图） | 是 |
+| README.md | 本说明 | 是 |
 
 ---
 
@@ -232,30 +228,28 @@ pip install -r requirements.txt   # 若无该文件，依赖为标准库 + tkint
 python simple_gui_booking.py
 ```
 
-在 Windows 项目目录构建单文件 EXE：
-```powershell
-python -m pip install -r requirements.txt
-python -m PyInstaller --clean XMUMSuperFastBook.spec
-Start-Process -FilePath .\dist\XMUMSuperFastBook-3.8.exe -ArgumentList '--self-test' -Wait -PassThru
+构建 EXE（PyInstaller，示例）：
+```bash
+pyinstaller --noconsole --onefile --name XMUMDailyBooking simple_gui_booking.py
 ```
-产物为 `dist/XMUMSuperFastBook-3.8.exe`。构建配置会将 `rooms.json` 打包进 EXE。自测退出码为 0 表示通过。默认配置仍存到 EXE 旁的 `XMUMDailyBookingData/`。
+> 如需 EXE 文件名带版本，可改 `--name XMUMDailyBooking-3.8`。默认配置仍存到 EXE 旁的 `XMUMDailyBookingData/`。
 
 ---
 
 ## 测试
 
 ```bash
-python -B test_booking.py
+python -B -m unittest test_booking.py
 ```
 
-离线测试覆盖原有预约规则、只读检查、续期和 DPAPI，以及提前建连、TCP 复用、触发精度、直订发送前无本地写入、停止清理和并发防重。DPAPI 测试在非 Windows 跳过。
+覆盖：同日并行允许/完全重复拒绝、单条每日一次防重、兜底目标展开（时段优先房间去重/跳过已开始时段/数量上限/无备选）、配置方案 CSV 保存-导出-导入往返、中文日期与 cascade 解析等。约 39 项通过（1 项 Windows DPAPI 加密测试在非 Windows 跳过）。
 
 ---
 
 ## 排错 FAQ
 
 - **改了 MAX_PARALLEL_BOOKINGS 但默认还是旧值？** 打开窗口默认值已改为“只认常量”，不再被历史覆盖；若你曾存过方案，载入方案会用方案里的 parallel。
-- **如何使用之前保存的配置？** 点“载入设置”读取 `plan.json`，或在并行面板点“载入”读取选定方案。
+- **默认勾选不生效？** 若 plan.json 已存过 `direct_submit:false`，旧配置优先；手动勾选保存或删除 plan.json 恢复默认。
 - **下拉框点空白后显示空？** 已修复（readonly Combobox 失焦回填），若仍异常请反馈具体控件。
 - **并行窗口没按钮？** 曾因解包字段数不匹配的回归，已修复并加了尺寸兜底。
 - **配置存哪了？** 默认 EXE 旁 `XMUMDailyBookingData/`；用“配置文件夹 → 打开配置文件夹”直接定位。

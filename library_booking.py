@@ -23,7 +23,7 @@ from html.parser import HTMLParser
 from http.cookies import SimpleCookie
 from itertools import product
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, perf_counter, perf_counter_ns
 from urllib.parse import urlencode
 
@@ -47,6 +47,8 @@ ALL_ROOMS = "all"
 SAME_TYPE = "same_type"
 ROOMS_FIRST = "room_first"
 SLOTS_FIRST = "slot_first"
+SLOTS_ASC = "asc"
+SLOTS_DESC = "desc"
 ROOMS_BY_TYPE = {
     kind: tuple(room for room, name in ROOMS.items() if re.fullmatch(pattern, name))
     for kind, (_, pattern) in ROOM_TYPES.items()
@@ -56,7 +58,7 @@ GRACE = 300
 WARMUP_SECONDS = 120
 FINAL_WARMUP_SECONDS = 5
 TRIGGER_SPIN_SECONDS = 0.1
-MAX_PARALLEL_BOOKINGS = 5
+MAX_PARALLEL_BOOKINGS = 100
 PAGE_TIMEOUT = 85
 SUBMIT_TIMEOUT = 75
 MAX_RESPONSE = 4_000_000
@@ -170,6 +172,7 @@ class Plan:
     backup_slot: str = ""
     all_slots: bool = False
     search_order: str = ROOMS_FIRST
+    slot_order: str = SLOTS_DESC
     backup_rooms: str = ""
     direct_submit: bool = True
     cascade: bool = False
@@ -191,6 +194,8 @@ class Plan:
             raise BookingError("遍历其他时段的设置无效。")
         if self.search_order not in (ROOMS_FIRST, SLOTS_FIRST):
             raise BookingError("请选择房间优先或时段优先。")
+        if self.slot_order not in (SLOTS_ASC, SLOTS_DESC):
+            raise BookingError("请选择其余时段的遍历顺序（正序或倒序）。")
         if self.backup_rooms not in ("", SAME_TYPE, ALL_ROOMS):
             raise BookingError("备选房间范围无效。")
         if self.offset == 0 and all(self.trigger >= slot[:5] + ":00" for slot in self.slots):
@@ -229,7 +234,8 @@ class Plan:
                 room += " → 同类其他房间"
         slots = " → ".join(self.preferred_slots)
         if self.all_slots:
-            slots += " → 其余时段"
+            order = "倒序" if self.slot_order == SLOTS_DESC else "正序"
+            slots += f" → 其余时段（{order}）"
         text = f"{day}  ·  {room}  ·  {slots}"
         if self.cascade and len(self.cascade_groups) > 1:
             text += "  ·  失败后备选兜底"
@@ -243,7 +249,10 @@ class Plan:
     def slots(self):
         preferred = self.preferred_slots
         if self.all_slots:
-            return preferred + tuple(slot for slot in SLOTS if slot not in preferred)
+            # 其余时段遍历顺序可选：倒序=从最晚(19:00-21:00)到最早(09:00-11:00)；
+            # 正序=从最早(09:00-11:00)到最晚。首选/备选始终排最前。
+            ordered = reversed(SLOTS) if self.slot_order == SLOTS_DESC else SLOTS
+            return preferred + tuple(slot for slot in ordered if slot not in preferred)
         return preferred
 
     @property
@@ -586,7 +595,7 @@ def interpret(status, body):
     if status in (301, 302, 303, 307, 308, 401, 419):
         return "unknown", f"HTTP {status}，请核对 My Bookings 并重新登录。"
     if status in (403, 409, 422, 429):
-        return "rejected", f"学校拒绝请求（HTTP {status}），请到网站查看限制。"
+        return "blocked", f"学校拒绝请求（HTTP {status}），请到网站查看限制。"
     uncertain = ("unknown", f"HTTP {status}，预约结果未确认。请查看 My Bookings。")
     if not 200 <= status < 300:
         return uncertain
@@ -599,6 +608,8 @@ def interpret(status, body):
     states = [
         str(obj[k]).lower().strip() for k in ("icon", "status", "success", "code") if k in obj
     ]
+    if any(v in ("401", "403", "409", "419", "422", "429", "denied") for v in states):
+        return "blocked", "学校返回请求限制或登录错误，请在预约网站核实。"
     if (
         obj.get("errors")
         or obj.get("error")
@@ -885,7 +896,8 @@ class Portal:
         page = Page(body)
         if self.stop is not None and self.stop.is_set():
             raise RequestStopped()
-        self.vault.save(self.cookies)
+        if self.save_session:
+            self.vault.save(self.cookies)
         return page
 
     def submit(self, plan, day, page, *, due=None):
@@ -912,9 +924,32 @@ class Portal:
         return submit
 
 
+def submit_immediate(portal, folder, plan, day, stopped, report=None, clock=now):
+    """Fetch the session token and send the fixed target without checking availability."""
+    if not plan.direct_booking:
+        raise BookingError("不查直订需要指定具体房间。")
+    if stopped():
+        return "skip", "任务已停止，未提交。"
+
+    def eligible():
+        stamp = clock().astimezone(MYT)
+        return 0 <= (day - stamp.date()).days <= 2 and (
+            day != stamp.date() or stamp.strftime("%H:%M") < plan.slot[:5]
+        )
+
+    if eligible():
+        page = portal.page(clock().astimezone(MYT).date())
+        if eligible():
+            result = submit_once(portal, folder, Selection(plan.room, plan.slot), day, page,
+                                 stopped, report)
+            return follow_direct_failure(portal, folder, plan, day, page, stopped, report,
+                                         result, clock=clock)
+    return "skip", "首选时段已开始或超出开放日期，未提交。"
+
+
 def execute(portal, folder, plan, day, live=False, stopped=lambda: False, clock=now, wait=None,
-            report=None):
-    """Require an available button and commit a durable claim before the POST."""
+            report=None, *, candidate=None):
+    """Check availability and commit a durable claim before the POST."""
     if stopped():
         return "skip", "任务已停止，未提交。"
     page = portal.page(day)
@@ -932,9 +967,16 @@ def execute(portal, folder, plan, day, live=False, stopped=lambda: False, clock=
     stamp = clock().astimezone(MYT)
     days_ahead = (day - stamp.date()).days
     after = stamp.strftime("%H:%M") if days_ahead == 0 else ""
-    slots = plan.eligible_slots(after)
+    slots = (candidate.slot,) if candidate and candidate.slot[:5] > after else (
+        () if candidate else plan.eligible_slots(after)
+    )
     if live and (not 0 <= days_ahead <= 2 or not slots):
         return "skip", "所选时段已开始或超出开放日期，未提交。"
+    if candidate is not None and live:
+        matches = page.buttons.get((candidate.room, str(day), *candidate.slot.split("-")), ())
+        if not matches or not page._enabled(candidate.room, matches):
+            return "unavailable", f"{candidate.describe(day)}。学校页面未显示可预约空位，未提交。"
+        return submit_once(portal, folder, candidate, day, page, stopped, report)
     rooms = sum(map(len, plan.room_groups))
     room_label = ROOMS[plan.room] if rooms == 1 and plan.room in ROOMS else f"{rooms} 间房"
     times = "、".join(slots) or "无尚未开始的时段"
@@ -959,11 +1001,10 @@ def execute(portal, folder, plan, day, live=False, stopped=lambda: False, clock=
         ) + "仅检查，未提交。"
     if not selected:
         return "unavailable", scope + "未提交。"
-    return submit_once(portal, folder, selected, day, page, stopped, report, daily_once=True)
+    return submit_once(portal, folder, selected, day, page, stopped, report)
 
 
-def execute_direct(portal, folder, plan, due, page, stopped, report=None, clock=now,
-                   daily_once=False):
+def execute_direct(portal, folder, plan, due, page, stopped, report=None, clock=now):
     """Submit one explicitly selected slot using an already authenticated session."""
     stamp = clock().astimezone(MYT)
     elapsed = (stamp - due).total_seconds()
@@ -974,10 +1015,10 @@ def execute_direct(portal, folder, plan, due, page, stopped, report=None, clock=
     if not 0 <= days_ahead <= 2 or (days_ahead == 0 and stamp.strftime("%H:%M") >= plan.slot[:5]):
         return "skip", "首选时段已开始或超出开放日期，未提交。"
     return submit_once(portal, folder, Selection(plan.room, plan.slot), day, page, stopped, report,
-                       due, daily_once=daily_once)
+                       due)
 
 
-def prepare_direct(portal, folder, plan, due, page, daily_once=False):
+def prepare_direct(portal, folder, plan, due, page):
     """Build and reserve the primary POST before the release time."""
     if page is None or not plan.direct_booking:
         return None, ("skip", "快速提交条件未满足，未发送预约请求。")
@@ -990,18 +1031,28 @@ def prepare_direct(portal, folder, plan, due, page, daily_once=False):
             return None, ("skip", "首选时段已开始，未提交。")
         expires = min(expires, starts)
     send = portal.prepare_submit(selected, day, page, due=due, expires=expires)
-    claim, result = claim_attempt(folder, selected, day, page, daily_once)
+    claim, result = claim_attempt(folder, selected, day, page)
     if claim is None:
         return None, result
     return PreparedSubmission(claim, send, due, expires, portal.stop), None
 
 
-# 视为“已订到”的结果：不必再兜底；其余（unavailable/failed/skip/unknown 等）继续换房换时段
-SETTLED_STATES = frozenset({"success", "rejected", "duplicate"})
+SETTLED_STATES = frozenset({"success", "rejected", "duplicate", "blocked"})
+
+
+def follow_direct_failure(portal, folder, plan, day, page, stopped, report, result, *, clock=None):
+    """Advance from the primary target only after a confirmed booking failure."""
+    if result[0] != "rejected" or not (plan.backup_rooms or plan.backup_slot or plan.all_slots):
+        return result
+    state, message, tried = run_cascade(
+        portal, folder, plan, day, page, stopped, report,
+        limit=CASCADE_MAX_TARGETS, budget=CASCADE_BUDGET_SECONDS, clock=clock or now,
+    )
+    return (state, message) if tried else result
 
 
 def run_cascade(portal, folder, plan, day, page, stopped, report, due=None, limit=0,
-                budget=0):
+                budget=0, clock=now):
     """主任务全部失败后，按备选房间 + 遍历时段的顺序依次兜底提交，直到订到为止。
 
     与单次预约失败后的行为一致：同样的备选房间范围、同样的遍历其余时段、
@@ -1011,9 +1062,16 @@ def run_cascade(portal, folder, plan, day, page, stopped, report, due=None, limi
     tried = []
     if stopped():
         return "skip", "任务已停止，未兜底提交。", tried
-    stamp = (due or now()).astimezone(MYT)
+    stamp = clock().astimezone(MYT)
     after = stamp.strftime("%H:%M") if day == stamp.date() else ""
-    targets = list(plan.cascade_targets(after))
+    if plan.direct_submit:
+        groups, slots = plan.room_groups, plan.eligible_slots(after)
+        ordered = (product(groups, slots) if plan.search_order == ROOMS_FIRST
+                   else ((rooms, slot) for slot, rooms in product(slots, groups)))
+        targets = [(room, slot) for rooms, slot in ordered for room in rooms
+                   if (room, slot) != (plan.room, plan.slot)]
+    else:
+        targets = list(plan.cascade_targets(after))
     if not targets:
         return "skip", "兜底时段均已开始，无可用目标。", tried
     if limit and limit > 0:
@@ -1024,28 +1082,41 @@ def run_cascade(portal, folder, plan, day, page, stopped, report, due=None, limi
             report(f"提示：兜底为串行提交，{len(targets)}个目标最多约需"
                    f"{len(targets)*SUBMIT_TIMEOUT//60}分钟，可能超过学校开放窗口，"
                    f"建议在并行面板少开几条兜底任务。")
-    deadline_at = (due or now()) + timedelta(seconds=budget) if budget and budget > 0 else None
+    deadline_at = (due or stamp) + timedelta(seconds=budget) if budget > 0 else None
     for room, slot in targets:
         if stopped():
             return "skip", "任务已停止，未继续兜底提交。", tried
-        if deadline_at and now() > deadline_at:
+        stamp = clock().astimezone(MYT)
+        if deadline_at and stamp >= deadline_at:
             return "unavailable", f"兜底达到时间上限，已试 {len(tried)} 个目标，仍未订到。", tried
-        state, message = submit_once(
-            portal, folder, Selection(room, slot), day, page, stopped, report, due
-        )
+        if plan.direct_submit:
+            if not 0 <= (day - stamp.date()).days <= 2:
+                return "skip", "已超出开放日期，未继续兜底提交。", tried
+            if day == stamp.date() and slot[:5] <= stamp.strftime("%H:%M"):
+                continue
+            state, message = submit_once(
+                portal, folder, Selection(room, slot), day, page, stopped, report, due
+            )
+        else:
+            state, message = execute(
+                portal, folder, plan, day, True, stopped, report=report,
+                candidate=Selection(room, slot),
+            )
         tried.append((room, slot, state))
         if report:
-            report(f"兜底 {ROOMS[room]} · {slot} → {state}。", detail=True)
-        if state in SETTLED_STATES:
+            report(message)
+        if plan.direct_submit:
+            if state not in ("rejected", "duplicate"):
+                return state, message, tried
+        elif state in SETTLED_STATES:
             return state, message, tried
     return "unavailable", f"兜底已试完 {len(tried)} 个房间时段组合，仍未订到。", tried
 
 
-def submit_once(portal, folder, selected, day, page, stopped, report, due=None,
-                daily_once=False):
+def submit_once(portal, folder, selected, day, page, stopped, report, due=None):
     if stopped():
         return "skip", "任务已停止，未提交。"
-    claim, result = claim_attempt(folder, selected, day, page, daily_once)
+    claim, result = claim_attempt(folder, selected, day, page)
     if claim is None:
         return result
     if stopped():
@@ -1058,35 +1129,43 @@ def submit_once(portal, folder, selected, day, page, stopped, report, due=None,
     return finish_attempt(claim, send, report)
 
 
+# --- 提交去重：仅“本次运行”有效，不落盘、不跨运行 ---
+# 去重键为 (账户, 日期, 房间, 时段)。它只在同一进程、同一次运行内防止对完全相同目标
+# 重复 POST（覆盖并行任务与兜底串行重试）；一旦程序重启或开始新的运行即清空，
+# 因此取消 / 超时 / 失败后再次提交一律放行，绝不因“本机历史记录”跨运行拦截。
+_DEDUPE_LOCK = Lock()
+_SUBMITTED = {}  # key(account, day, room, slot) -> state(str)
+
+
+def reset_dedupe():
+    """清空本次运行的提交去重记录。
+
+    每次开始新的运行（启动每日预约 / 立即预约 / 并行预约 / 重新布防）都会调用，
+    保证上一次运行的记录不会残留到下一次。程序重启时内存自然清空，等价效果。
+    """
+    with _DEDUPE_LOCK:
+        _SUBMITTED.clear()
+
+
 @dataclass
 class AttemptClaim:
-    path: Path
     key: tuple
     selected: Selection
     day: date
     active: bool = True
 
     def release(self):
-        if self.active:
-            self.write(
-                "DELETE FROM attempts WHERE account=? AND day=? AND room=? AND slot=? "
-                "AND state='pending'", self.key,
-            )
+        # 放弃本次占位：仅清除仍处于 pending 的记录，之后可对同一目标重新提交。
+        with _DEDUPE_LOCK:
+            if _SUBMITTED.get(self.key) == "pending":
+                _SUBMITTED.pop(self.key, None)
+        self.active = False
 
     def finish(self, state):
-        self.write(
-            "UPDATE attempts SET state=? WHERE account=? AND day=? AND room=? AND slot=?",
-            (state, *self.key),
-        )
-
-    def write(self, sql, values):
-        # Once a send is possible, an update error must leave the durable claim in place.
+        # 落定本次结果到“本次运行”内存表（success/rejected/unknown/... 均可被同次运行识别去重）。
+        with _DEDUPE_LOCK:
+            _SUBMITTED[self.key] = state
         self.active = False
-        db = sqlite3.connect(self.path, timeout=1, isolation_level=None)
-        try:
-            db.execute(sql, values)
-        finally:
-            db.close()
 
 
 @dataclass
@@ -1108,38 +1187,42 @@ class PreparedSubmission:
         return finish_attempt(self.claim, lambda: self.send(gate), report, gate)
 
 
-def claim_attempt(folder, selected, day, page, daily_once):
+@dataclass(frozen=True)
+class RebookingRecord:
+    account: str
+    day: date
+    room: str
+    slot: str
+
+
+def rebooking_records(folder, today):
+    """去重已改为仅本次运行、不落盘，因此没有可跨运行恢复的“历史成功记录”。
+
+    保留该函数以兼容既有调用方；恒定返回空元组。
+    """
+    return ()
+
+
+def confirm_cancelled(folder, record):
+    """无持久化记录可释放（去重不落盘）。保留以兼容调用方，恒定返回 True。"""
+    return True
+
+
+def claim_attempt(folder, selected, day, page):
+    """占位本次运行的 (账户, 日期, 房间, 时段)。
+
+    同一次运行内若该目标已存在非 cancelled 记录，则判定为重复提交并拒绝；
+    否则登记为 pending 并返回一个可 release/finish 的 AttemptClaim。
+    不读写任何磁盘文件，故不跨运行拦截。
+    """
     account = hashlib.sha256(page.user.strip().lower().encode()).hexdigest()
     key = (account, str(day), selected.room, selected.slot)
-    path = folder / "history.sqlite3"
-    db = sqlite3.connect(path, timeout=1, isolation_level=None)
-    try:
-        # The daily guard and the insert must observe the same transaction.
-        db.execute("BEGIN IMMEDIATE")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS attempts (account TEXT, day TEXT, room TEXT, slot TEXT, state TEXT, PRIMARY KEY(account, day, room, slot))"
-        )
-        _migrate_attempts_table(db)
-        if daily_once:
-            row = db.execute(
-                "SELECT state FROM attempts WHERE account=? AND day=? LIMIT 1",
-                (account, str(day)),
-            ).fetchone()
-            if row is not None:
-                db.commit()
-                return None, ("duplicate", "此账户当天已有提交记录，已防止重复预约。请查看 My Bookings。")
-        try:
-            db.execute(
-                "INSERT INTO attempts VALUES (?,?,?,?,?)",
-                (*key, "pending"),
-            )
-        except sqlite3.IntegrityError:
-            db.commit()
-            return None, ("duplicate", "此账户当天该房间时段已有提交记录，已防止重复预约。请查看 My Bookings。")
-        db.commit()
-        return AttemptClaim(path, key, selected, day), None
-    finally:
-        db.close()
+    with _DEDUPE_LOCK:
+        state = _SUBMITTED.get(key)
+        if state is not None and state != "cancelled":
+            return None, ("duplicate", "本次运行中该房间时段已提交过，请在学校网站核实。")
+        _SUBMITTED[key] = "pending"
+    return AttemptClaim(key, selected, day), None
 
 
 def finish_attempt(claim, send, report, gate=None):
@@ -1159,24 +1242,8 @@ def finish_attempt(claim, send, report, gate=None):
         return "skip", "已取消尚未放行的预约，未提交。"
     claim.finish(state)
     if report:
-        report("已保存本次提交状态。", detail=True)
+        report("已记录本次提交结果（仅本次运行）。", detail=True)
     return state, f"{claim.selected.describe(claim.day)}。{message}"
-
-
-def _migrate_attempts_table(db):
-    """旧版本主键为 (account, day)，一天仅允许一条。重建为 (account, day, room, slot)
-    以兼容同一日期并行提交多条任务，同时保留历史记录。"""
-    pk_cols = [row for row in db.execute("PRAGMA table_info(attempts)") if row[5] > 0]
-    if len(pk_cols) == 2:
-        db.execute("ALTER TABLE attempts RENAME TO attempts_old")
-        db.execute(
-            "CREATE TABLE attempts (account TEXT, day TEXT, room TEXT, slot TEXT, state TEXT, "
-            "PRIMARY KEY(account, day, room, slot))"
-        )
-        db.execute(
-            "INSERT OR IGNORE INTO attempts SELECT account, day, room, slot, state FROM attempts_old"
-        )
-        db.execute("DROP TABLE attempts_old")
 
 
 @dataclass(frozen=True)
@@ -1187,7 +1254,7 @@ class DirectBatch:
     def __post_init__(self):
         if type(self.parallel) is not int or not 1 <= self.parallel <= MAX_PARALLEL_BOOKINGS:
             raise BookingError(f"并发上限须为 1 至 {MAX_PARALLEL_BOOKINGS}。")
-        if not self.plans or not all(plan.direct_booking for plan in self.plans):
+        if not self.plans or not all(plan.room in ROOMS for plan in self.plans):
             raise BookingError("请至少选择一条任务，每条须指定具体房间和时段。")
         # 允许同一目标日期安排多条任务（不同房间/时段并行提交），
         # 仅禁止“日期+房间+时段”完全相同的重复任务。

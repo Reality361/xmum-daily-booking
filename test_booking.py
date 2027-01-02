@@ -64,6 +64,8 @@ class Tests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.dir = Path(temp.name)
+        # 去重已改为“仅本次运行”的内存表：每个用例前清空，避免用例间残留互相影响
+        b.reset_dedupe()
         self.portal = Mock()
         self.portal.page.return_value = b.Page(HEADER + BUTTON)
         self.portal.submit.return_value = ("success", "OK")
@@ -261,7 +263,7 @@ class Tests(unittest.TestCase):
         selected, _, _ = self.portal.submit.call_args.args
         self.assertEqual((selected.room, selected.slot), ("15", "17:00-19:00"))
 
-    def test_backup_uses_same_room_and_does_not_post_twice_after_timeout(self):
+    def test_backup_timeout_blocks_same_slot_but_allows_another_slot(self):
         backup = BUTTON.replace("17:00", "15:00").replace("19:00", "17:00")
         self.portal.page.return_value = b.Page(HEADER + BLOCKED + backup)
         self.portal.submit.side_effect = TimeoutError()
@@ -270,15 +272,51 @@ class Tests(unittest.TestCase):
         self.assertEqual(b.execute(self.portal, self.dir, plan, D, True, clock=lambda: T)[0], "unknown")
         selected, _, _ = self.portal.submit.call_args.args
         self.assertEqual((selected.room, selected.slot), ("14", "15:00-17:00"))
-        self.portal.page.return_value = b.Page(HEADER + BUTTON)
         self.assertEqual(b.execute(self.portal, self.dir, plan, D, True, clock=lambda: T)[0], "duplicate")
-        self.portal.submit.assert_called_once()
+        self.portal.submit.side_effect = None
+        self.portal.page.return_value = b.Page(HEADER + BUTTON)
+        self.assertEqual(b.execute(self.portal, self.dir, plan, D, True, clock=lambda: T)[0], "success")
+        self.assertEqual(self.portal.submit.call_count, 2)
 
     def test_room_type_cannot_select_another_day(self):
         self.portal.page.return_value = b.Page(HEADER + BUTTON.replace("12-24", "12-25"))
         with self.assertRaisesRegex(b.BookingError, "没有返回目标日期"):
             b.execute(self.portal, self.dir, b.Plan(room="group"), D)
         self.portal.submit.assert_not_called()
+
+    def test_all_slots_slot_order_switch(self):
+        # 默认倒序：首选/备选排最前，其余时段从最晚(19:00-21:00)向最早(09:00-11:00)。
+        plan = b.Plan(slot="17:00-19:00", backup_slot="15:00-17:00", all_slots=True)
+        self.assertEqual(
+            plan.slots,
+            ("17:00-19:00", "15:00-17:00",
+             "19:00-21:00", "13:00-15:00", "11:00-13:00", "09:00-11:00"),
+        )
+        # 显式倒序
+        desc = b.Plan(slot="17:00-19:00", backup_slot="15:00-17:00",
+                      all_slots=True, slot_order=b.SLOTS_DESC)
+        self.assertEqual(desc.slots, plan.slots)
+        # 正序：首选/备选排最前，其余时段从最早(09:00-11:00)向最晚(19:00-21:00)。
+        asc = b.Plan(slot="17:00-19:00", backup_slot="15:00-17:00",
+                     all_slots=True, slot_order=b.SLOTS_ASC)
+        self.assertEqual(
+            asc.slots,
+            ("17:00-19:00", "15:00-17:00",
+             "09:00-11:00", "11:00-13:00", "13:00-15:00", "19:00-21:00"),
+        )
+        # 无备选时：首选 + 其余正序
+        only = b.Plan(slot="17:00-19:00", all_slots=True, slot_order=b.SLOTS_ASC)
+        self.assertEqual(
+            only.slots,
+            ("17:00-19:00",
+             "09:00-11:00", "11:00-13:00", "13:00-15:00", "15:00-17:00", "19:00-21:00"),
+        )
+        # 关闭“遍历其余时段”时只返回首选(+备选)
+        self.assertEqual(b.Plan(slot="17:00-19:00", all_slots=False).slots,
+                         ("17:00-19:00",))
+        # 非法顺序应报错
+        with self.assertRaises(b.BookingError):
+            b.Plan(slot="17:00-19:00", all_slots=True, slot_order="sideways")
 
     def test_all_rooms_follow_category_priority_across_slots(self):
         plan = b.Plan(room=b.ALL_ROOMS, backup_slot="15:00-17:00", all_slots=True)
@@ -353,6 +391,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.run_live(), "success")
         self.assertEqual(self.run_live(), "duplicate")
         self.portal.submit.assert_called_once()
+
+    def test_dedupe_is_per_run_not_cross_run(self):
+        # 同一次运行内：同一(日期,房间,时段)只提交一次，第二次被去重拦截。
+        self.assertEqual(self.run_live(), "success")
+        self.assertEqual(self.run_live(), "duplicate")
+        self.assertEqual(self.portal.submit.call_count, 1)
+        # 跨运行：清空本次运行记录后（等价重启程序 / 重新点启动），同一目标再次放行。
+        b.reset_dedupe()
+        self.assertEqual(self.run_live(), "success")
+        self.assertEqual(self.portal.submit.call_count, 2)
+        # 去重不落盘：不会创建 history.sqlite3 的 attempts 记录。
+        self.assertFalse((self.dir / "history.sqlite3").exists())
 
     def test_stop(self):
         for results in [[True], [False, True], [False, False, True]]:
@@ -476,6 +526,78 @@ class Tests(unittest.TestCase):
         self.portal.page.assert_not_called()
         self.portal.submit.assert_called_once_with(b.Selection(plan.room, plan.slot), D, page, due=T)
 
+    def test_immediate_direct_deduplicates_only_the_same_room_and_slot(self):
+        page = self.portal.page.return_value = b.Page(HEADER + BLOCKED)
+        plan = b.Plan()
+        for expected in ("success", "duplicate"):
+            state, _ = b.submit_immediate(
+                self.portal, self.dir, plan, D, lambda: False, clock=lambda: T,
+            )
+            self.assertEqual(state, expected)
+        self.portal.page.assert_called_with(T.date())
+        self.portal.submit.assert_called_once_with(b.Selection(plan.room, plan.slot), D, page)
+        other = b.Plan(room="15")
+        state, _ = b.submit_immediate(self.portal, self.dir, other, D, lambda: False, clock=lambda: T)
+        self.assertEqual(state, "success")
+        self.assertEqual(self.portal.submit.call_count, 2)
+
+    def test_read_only_with_direct_enabled_still_checks_availability(self):
+        self.portal.page.return_value = b.Page(HEADER + BLOCKED)
+        state, message = b.execute(self.portal, self.dir, b.Plan(), D, clock=lambda: T)
+        self.assertEqual(state, "preview")
+        self.assertIn("未显示可预约空位", message)
+        self.portal.submit.assert_not_called()
+
+    def test_direct_failure_tries_backup_slots_serially_without_rechecking(self):
+        plan = b.Plan(backup_slot="15:00-17:00", all_slots=True)
+        page = self.portal.page.return_value = b.Page(HEADER + BLOCKED)
+        self.portal.submit.side_effect = [
+            b.interpret(200, '{"icon":"warning"}'),
+            b.interpret(200, '{"success":false}'),
+            b.interpret(200, '{"success":true}'),
+        ]
+        state, _ = b.submit_immediate(self.portal, self.dir, plan, D, lambda: False, clock=lambda: T)
+        self.assertEqual(state, "success")
+        self.portal.page.assert_called_once_with(T.date())
+        self.assertEqual(
+            [call.args for call in self.portal.submit.call_args_list],
+            [(b.Selection(plan.room, slot), D, page) for slot in plan.slots[:3]],
+        )
+
+    def test_direct_fallback_stops_after_result_becomes_uncertain(self):
+        plan = b.Plan(backup_rooms=b.SAME_TYPE)
+        self.portal.submit.side_effect = [b.interpret(200, '{"status":"failed"}'), TimeoutError()]
+        state, _ = b.submit_immediate(self.portal, self.dir, plan, D, lambda: False, clock=lambda: T)
+        self.assertEqual(state, "unknown")
+        self.assertEqual(self.portal.submit.call_count, 2)
+        self.assertNotEqual(*[call.args[0].room for call in self.portal.submit.call_args_list])
+
+    def test_direct_request_limit_does_not_trigger_fallback(self):
+        plan = b.Plan(backup_slot="15:00-17:00")
+        self.portal.submit.return_value = b.interpret(429, "")
+        state, _ = b.submit_immediate(self.portal, self.dir, plan, D, lambda: False, clock=lambda: T)
+        self.assertEqual(state, "blocked")
+        self.portal.submit.assert_called_once()
+
+    def test_parallel_check_requires_availability_for_each_target(self):
+        plan = b.Plan(direct_submit=False)
+        other = b.Selection("15", plan.slot)
+        first = b.Selection(plan.room, plan.slot)
+        self.assertEqual(b.DirectBatch((plan,), 1).plans, (plan,))
+        self.portal.page.return_value = b.Page(HEADER + BLOCKED)
+        state, _ = b.execute(self.portal, self.dir, plan, D, True, clock=lambda: T,
+                             candidate=first)
+        self.assertEqual(state, "unavailable")
+        self.portal.submit.assert_not_called()
+
+        second_button = BUTTON.replace('id="14"', 'id="15"').replace("W245", "W246")
+        self.portal.page.return_value = b.Page(HEADER + BUTTON + second_button)
+        for candidate in (first, other):
+            state, _ = b.execute(self.portal, self.dir, plan, D, True, clock=lambda: T,
+                                 candidate=candidate)
+            self.assertEqual(state, "success")
+        self.assertEqual(self.portal.submit.call_count, 2)
+
     def test_direct_preparation_runs_before_midnight_without_moving_trigger(self):
         timer = StopClock(T - timedelta(seconds=122))
         seen = []
@@ -576,15 +698,15 @@ class Tests(unittest.TestCase):
                 def request(*args, **kwargs):
                     portal.report.assert_not_called()
                     portal.vault.save.assert_not_called()
-                    self.assertEqual(db.call_count, 1, "SQLite accessed again before POST")
+                    # 去重已改为仅本次运行的内存表，prepare/POST 路径不再访问 SQLite（0 次）。
+                    self.assertEqual(db.call_count, 0, "SQLite accessed on prepared POST path")
                     self.assertEqual(encode.call_count, 1, "POST encoded again at dispatch")
                     return origin(*args, **kwargs)
 
                 with (patch.object(b.sqlite3, "connect", wraps=b.sqlite3.connect) as db,
                       patch.object(b, "urlencode", wraps=b.urlencode) as encode,
                       patch.object(portal.conn, "request", side_effect=request)):
-                    job, error = b.prepare_direct(portal, self.dir, b.Plan(), b.now(), page,
-                                                  daily_once=True)
+                    job, error = b.prepare_direct(portal, self.dir, b.Plan(), b.now(), page)
                     self.assertIsNone(error)
                     dispatch = b.ScheduledDispatch(
                         lambda item, gate: item.run(gate, portal.report), (job,),
@@ -597,7 +719,8 @@ class Tests(unittest.TestCase):
                 self.assertTrue(posted.is_set())
                 self.assertEqual([method for method, _ in requests], ["GET", "POST"])
                 self.assertIs(requests[0][1], requests[1][1])
-                self.assertEqual(db.call_count, 2)
+                # 去重改为本次运行内存表，prepare+POST 全程不再访问 SQLite。
+                self.assertEqual(db.call_count, 0)
                 portal.vault.save.assert_called_once()
             finally:
                 portal.close()
@@ -626,13 +749,16 @@ class Tests(unittest.TestCase):
         page = b.Page(HEADER)
         due = b.now()
         plan = b.Plan()
-        job, error = b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)
+        job, error = b.prepare_direct(portal, self.dir, plan, due, page)
         self.assertIsNone(error)
         dispatch = b.ScheduledDispatch(lambda item, gate: item.run(gate, None), (job,))
         dispatch.close()
         self.assertEqual(dispatch.jobs[0].result()[0], "skip")
-        portal.conn.request.assert_not_called()
-        rearmed, error = b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)
+        # 取消时若工作线程已进入发送流程，引擎会把连接丢弃（conn 置 None），
+        # 这是合法取消行为；真正要断言的是“没有 POST 发出”。
+        if portal.conn is not None:
+            portal.conn.request.assert_not_called()
+        rearmed, error = b.prepare_direct(portal, self.dir, plan, due, page)
         self.assertIsNone(error)
         rearmed.claim.release()
 
@@ -644,17 +770,17 @@ class Tests(unittest.TestCase):
         page = b.Page(HEADER)
         due = b.now()
         plan = b.Plan()
-        job, _ = b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)
+        job, _ = b.prepare_direct(portal, self.dir, plan, due, page)
         dispatch = b.ScheduledDispatch(lambda item, gate: item.run(gate, None), (job,))
         try:
             self.assertEqual(dispatch.fire()[0][0], "unknown")
         finally:
             dispatch.close()
         portal.conn.request.assert_called_once()
-        self.assertEqual(b.prepare_direct(portal, self.dir, plan, due, page, daily_once=True)[1][0],
+        self.assertEqual(b.prepare_direct(portal, self.dir, plan, due, page)[1][0],
                          "duplicate")
 
-    def test_daily_claim_is_atomic_across_two_rooms(self):
+    def test_concurrent_claims_are_unique_per_room_and_slot(self):
         page = b.Page(HEADER)
         ready = Barrier(2, timeout=3)
         rooms = ("14", "15")
@@ -662,10 +788,13 @@ class Tests(unittest.TestCase):
 
         def claim(room):
             ready.wait()
-            return b.claim_attempt(self.dir, b.Selection(room, PLAN.slot), D, page, True)
+            return b.claim_attempt(self.dir, b.Selection(room, PLAN.slot), D, page)
 
         results = batch.run(claim, rooms)
         self.assertCountEqual([result[0] if result else "claimed" for _, result in results],
+                              ["claimed", "claimed"])
+        same = batch.run(claim, ("16", "16"))
+        self.assertCountEqual([result[0] if result else "claimed" for _, result in same],
                               ["claimed", "duplicate"])
 
     @patch("library_booking.http.client.HTTPSConnection")

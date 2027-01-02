@@ -118,6 +118,7 @@ ROOM_CHOICES = (
 )
 NO_BACKUP = "不设备选"
 SEARCH_ORDERS = {"房间优先": b.ROOMS_FIRST, "时段优先": b.SLOTS_FIRST}
+SLOT_ORDERS = {"正序（早→晚）": b.SLOTS_ASC, "倒序（晚→早）": b.SLOTS_DESC}
 BACKUP_ROOMS = {"限所选房间": "", "同类其他房间": b.SAME_TYPE, "所有其他房间": b.ALL_ROOMS}
 
 
@@ -183,6 +184,7 @@ class SimpleGUI:
         self.busy = self.running = False
         self.closing = False
         self.active = None
+        self.active_batch = None
         self.immediate_day = None
         self.run_id = None
         self.history_window = None
@@ -261,11 +263,15 @@ class SimpleGUI:
         self.backup_slot = tk.StringVar(value=plan.backup_slot or NO_BACKUP)
         self.offset = tk.StringVar(value=DAYS[plan.offset])
         self.trigger = tk.StringVar(value=plan.trigger)
+        self.batch_trigger = tk.StringVar(value=b.Plan().trigger)
         self.refresh = tk.BooleanVar(value=plan.refresh)
         self.direct_submit = tk.BooleanVar(value=plan.direct_submit)
         self.all_slots = tk.BooleanVar(value=plan.all_slots)
         self.search_order = tk.StringVar(
             value=next(label for label, order in SEARCH_ORDERS.items() if order == plan.search_order)
+        )
+        self.slot_order = tk.StringVar(
+            value=next(label for label, o in SLOT_ORDERS.items() if o == plan.slot_order)
         )
         self.backup_rooms = tk.StringVar(
             value=next(label for label, scope in BACKUP_ROOMS.items() if scope == plan.backup_rooms)
@@ -275,10 +281,12 @@ class SimpleGUI:
             ("首选时段", self.slot, b.SLOTS, 14),
             ("备选时段", self.backup_slot, (NO_BACKUP, *b.SLOTS), 14),
             ("预约哪一天", self.offset, DAYS, 12),
-            ("每日触发", self.trigger, None, 10),
+            ("单条每日触发", self.trigger, None, 12),
         ]
+        self.single_fields = []
         for i, (label, var, options, width) in enumerate(fields):
-            ttk.Label(body, text=label).grid(row=0, column=i, sticky="w", pady=(0, 5))
+            caption = ttk.Label(body, text=label)
+            caption.grid(row=0, column=i, sticky="w", pady=(0, 5))
             if options:
                 widget = ttk.Combobox(
                     body, values=options, textvariable=var, width=width, state="readonly"
@@ -288,6 +296,7 @@ class SimpleGUI:
                 widget = ttk.Entry(body, textvariable=var, width=width)
             widget.grid(row=1, column=i, sticky="ew", padx=(0, 10 if i < len(fields) - 1 else 0))
             self.inputs.append((widget, "readonly" if options else "normal"))
+            self.single_fields.extend((caption, widget))
         self.preview = tk.StringVar()
         ttk.Label(
             body,
@@ -311,6 +320,14 @@ class SimpleGUI:
         )
         all_slots.pack(side="left", padx=(0, 20))
         self.inputs.append((all_slots, "normal"))
+        ttk.Label(options, text="其余时段").pack(side="left", padx=(0, 5))
+        slot_order_cb = ttk.Combobox(
+            options, textvariable=self.slot_order, values=tuple(SLOT_ORDERS),
+            state="readonly", width=13,
+        )
+        protect_combobox(slot_order_cb, self.slot_order)
+        slot_order_cb.pack(side="left", padx=(0, 20))
+        self.inputs.append((slot_order_cb, "readonly"))
         ttk.Label(options, text="搜索顺序").pack(side="left", padx=(0, 5))
         priority = ttk.Combobox(
             options, textvariable=self.search_order, values=tuple(SEARCH_ORDERS),
@@ -327,7 +344,7 @@ class SimpleGUI:
         checks.pack(side="left")
         self.inputs.append((checks, "normal"))
         direct = ttk.Checkbutton(
-            options, text="定时到点直订首选", variable=self.direct_submit,
+            options, text="不查直订", variable=self.direct_submit,
         )
         direct.pack(side="left", padx=(12, 0))
         self.inputs.append((direct, "normal"))
@@ -431,16 +448,17 @@ class SimpleGUI:
         if len(t) == 5:
             t += ":00"
         return b.Plan(
-            ROOM_CHOICES[self.room.get()],
-            self.slot.get(),
-            t,
-            DAYS.index(self.offset.get()),
-            self.refresh.get(),
-            "" if self.backup_slot.get() == NO_BACKUP else self.backup_slot.get(),
-            self.all_slots.get(),
-            SEARCH_ORDERS[self.search_order.get()],
-            BACKUP_ROOMS[self.backup_rooms.get()],
-            self.direct_submit.get(),
+            room=ROOM_CHOICES[self.room.get()],
+            slot=self.slot.get(),
+            trigger=t,
+            offset=DAYS.index(self.offset.get()),
+            refresh=self.refresh.get(),
+            backup_slot="" if self.backup_slot.get() == NO_BACKUP else self.backup_slot.get(),
+            all_slots=self.all_slots.get(),
+            search_order=SEARCH_ORDERS[self.search_order.get()],
+            slot_order=SLOT_ORDERS[self.slot_order.get()],
+            backup_rooms=BACKUP_ROOMS[self.backup_rooms.get()],
+            direct_submit=self.direct_submit.get(),
         )
 
     def update_auth(self):
@@ -475,6 +493,7 @@ class SimpleGUI:
         self.direct_submit.set(plan.direct_submit)
         self.all_slots.set(plan.all_slots)
         self.search_order.set(next(label for label, order in SEARCH_ORDERS.items() if order == plan.search_order))
+        self.slot_order.set(next(label for label, o in SLOT_ORDERS.items() if o == plan.slot_order))
         self.backup_rooms.set(next(label for label, scope in BACKUP_ROOMS.items() if scope == plan.backup_rooms))
         self.report("已载入设置。")
 
@@ -521,10 +540,12 @@ class SimpleGUI:
             "房间优先会查完当前房间范围的可选时段；时段优先会查完当前时段的所选房间。"
             "通过“历史日志”可按日期、房间或查询编号查阅筛选明细。\n\n"
             "「立即预约」以当前日期加偏移量为目标，只执行一次。\n\n"
+            "「不查直订」适用于定时、立即和并行预约，需要指定具体房间。"
+            "取消勾选后先查空位。“仅检查，不提交”始终只读。\n\n"
             "4. 勾选“每 30 分钟自动续期”后，只要窗口仍开着（包括最小化），就会只读检查登录。"
             "续期失败且学校要求重新登录时，请点“浏览器登录”。"
             "按停止后可以修改预约设置。\n\n"
-            "5. 每个账户每个目标日期最多提交一次。如结果不明、已取消或需要改约，请在学校网站办理。\n\n"
+            "5. 本机按账号、预约日期、房间和时段防重。同日预约限制由学校服务器判定。\n\n"
             f"设置与日志保存在 {self.folder}",
         )
 
@@ -748,10 +769,15 @@ class SimpleGUI:
             except (ValueError, KeyError, b.BookingError) as exc:
                 messagebox.showerror("请检查设置", str(exc))
                 return
+            if plan.direct_submit and not plan.direct_booking:
+                messagebox.showinfo("请选择具体房间", "不查直订需要指定具体房间。")
+                return
             day = plan.target(b.now())
+            details = ("直接提交首选，明确失败后按备选顺序继续。"
+                       if plan.direct_booking else "现在开始查询，找到空位即提交一次预约。")
             if messagebox.askokcancel(
                 "确认立即预约",
-                f"{plan.describe(day)}\n\n现在开始查询，找到空位即提交一次预约。",
+                f"{plan.describe(day)}\n\n{details}",
                 parent=self.root,
             ):
                 self.begin(
@@ -767,11 +793,11 @@ class SimpleGUI:
         if live:
             due = plan.next_run(b.now())
             if plan.direct_submit and not plan.direct_booking:
-                messagebox.showinfo("请选择具体房间", "定时直订需要指定一个房间。")
+                messagebox.showinfo("请选择具体房间", "不查直订需要指定具体房间。")
                 return
             if plan.direct_booking:
-                summary = b.Selection(plan.room, plan.slot).describe(plan.target(due))
-                details = "\n到点直接提交首选一次。建议提前两分钟启动，让程序准备会话。"
+                summary = plan.describe(plan.target(due))
+                details = "\n到点直接提交首选，明确失败后按备选顺序继续。建议提前两分钟启动。"
             else:
                 summary = plan.describe(plan.target(due))
                 details = ""
@@ -829,18 +855,41 @@ class SimpleGUI:
         window.grab_set()
         panel = ttk.Frame(window, padding=18)
         panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(2, weight=1)
         ttk.Label(
             panel,
-            text="每条任务单独选择日期、房间和时段；同一日期可添加多条任务并行提交。"
-                 "各条任务共用主窗口的每日触发时间。",
+            text="同一批任务共用下方的并行触发时间。每条任务可单独选择预约日期、房间和时段。",
         ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 12))
         header = ttk.Frame(panel)
         header.grid(row=1, column=0, columnspan=4, sticky="ew")
         ttk.Label(header, text="日期", width=12).pack(side="left")
         ttk.Label(header, text="房间", width=28).pack(side="left", padx=8)
         ttk.Label(header, text="时段", width=15).pack(side="left")
-        rows_frame = ttk.Frame(panel)
-        rows_frame.grid(row=2, column=0, columnspan=4, sticky="ew")
+        task_list = ttk.Frame(panel)
+        task_list.grid(row=2, column=0, columnspan=4, sticky="nsew")
+        task_list.columnconfigure(0, weight=1)
+        task_list.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(task_list, height=190, highlightthickness=0,
+                           background=ttk.Style(window).lookup("TFrame", "background"))
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(task_list, orient="vertical", command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        rows_frame = ttk.Frame(canvas)
+        rows_window = canvas.create_window(0, 0, window=rows_frame, anchor="nw")
+        rows_frame.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(rows_window)))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(rows_window, width=event.width))
+
+        def scroll_tasks(event):
+            widget = event.widget
+            while widget is not None and widget is not canvas:
+                widget = getattr(widget, "master", None)
+            if widget is canvas:
+                canvas.yview_scroll(-int(event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+                return "break"
+
+        window.bind("<MouseWheel>", scroll_tasks)
         # 每条任务： (日期Var, 房间Var, 时段Var, 兜底Var)
         row_vars = []
 
@@ -881,6 +930,8 @@ class SimpleGUI:
             chk = ttk.Checkbutton(line, text="失败后备选", variable=var_cascade)
             chk.pack(side="left", padx=(10, 0))
             ttk.Button(line, text="删除", width=6, command=remove).pack(side="left", padx=8)
+            for combo in (cb_offset, cb_room, cb_slot):
+                combo.bind("<MouseWheel>", scroll_tasks)
             row_vars.append((var_offset, var_room, var_slot, var_cascade))
 
         for r in saved_rows:
@@ -888,26 +939,27 @@ class SimpleGUI:
         if not row_vars:
             add_row()
 
-        # 启动条：置于任务列表上方、强调色大按钮，和主窗口「启动每日预约」同系配色。
-        # 行号从 3 起整体后移，故下方 controls / bar 的 grid row 相应 +1。
         startbar = ttk.Frame(panel)
         startbar.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(12, 4))
-        ttk.Label(
-            startbar,
-            text="确认上方任务后，点击右侧启动 →",
-            foreground="#526c80",
-        ).pack(side="left")
+        ttk.Label(startbar, text="并行每日触发（UTC+8）").pack(side="left")
+        ttk.Entry(startbar, textvariable=self.batch_trigger, width=11).pack(side="left", padx=(8, 0))
         start_btn = ttk.Button(startbar, text="▶  启动每日并行预约", style="Start.TButton")
         start_btn.pack(side="right")  # command 在 start() 定义后绑定
 
         controls = ttk.Frame(panel)
         controls.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(12, 0))
-        ttk.Button(controls, text="添加同一日期任务",
-                   command=lambda: add_row()).pack(side="left")
+
+        def add_visible_row():
+            add_row()
+            rows_frame.update_idletasks()
+            canvas.yview_moveto(1)
+
+        ttk.Button(controls, text="添加同一日期任务", command=add_visible_row).pack(side="left")
         ttk.Label(controls, text="  并发上限").pack(side="left", padx=(12, 6))
         parallel = tk.StringVar(window, value=str(parallel))
         ttk.Spinbox(controls, textvariable=parallel, from_=1,
                     to=b.MAX_PARALLEL_BOOKINGS, state="readonly", width=4).pack(side="left")
+        ttk.Checkbutton(controls, text="不查直订", variable=self.direct_submit).pack(side="left", padx=(12, 0))
 
         # ---- 配置方案：保存 / 载入 / 删除 ----
         def collect_rows():
@@ -979,6 +1031,7 @@ class SimpleGUI:
                 line.destroy()
             for r in rows:
                 add_row((r["offset"], r["room"], r["slot"], r.get("cascade", True)))
+            canvas.after_idle(canvas.yview_moveto, 0)
             p = profs[name].get("parallel")
             if isinstance(p, int) and 1 <= p <= limit:
                 parallel.set(str(p))
@@ -1085,19 +1138,21 @@ class SimpleGUI:
                 messagebox.showinfo("操作进行中", "请等当前操作结束后再启动并行预约。")
                 return
             try:
-                trigger = self.trigger.get().strip()
+                trigger = self.batch_trigger.get().strip()
                 if len(trigger) == 5:
                     trigger += ":00"
                 backup_slot = "" if self.backup_slot.get() == NO_BACKUP else self.backup_slot.get()
                 search_order = SEARCH_ORDERS[self.search_order.get()]
+                slot_order = SLOT_ORDERS[self.slot_order.get()]
                 backup_rooms = BACKUP_ROOMS[self.backup_rooms.get()]
                 all_slots = self.all_slots.get()
                 plans = tuple(
                     b.Plan(room=NAMES[var_room.get()], slot=var_slot.get(),
                            offset=DAYS.index(var_offset.get()),
-                           trigger=trigger, refresh=self.refresh.get(), direct_submit=True,
+                           trigger=trigger, refresh=self.refresh.get(), direct_submit=self.direct_submit.get(),
                            backup_slot=backup_slot, all_slots=all_slots,
-                           search_order=search_order, backup_rooms=backup_rooms,
+                           search_order=search_order, slot_order=slot_order,
+                           backup_rooms=backup_rooms,
                            cascade=bool(var_cascade.get()))
                     for var_offset, var_room, var_slot, var_cascade in row_vars
                 )
@@ -1120,29 +1175,28 @@ class SimpleGUI:
             if not messagebox.askokcancel(
                 "启动每日并行预约",
                 f"{due:%Y-%m-%d %H:%M:%S（UTC+8）}\n{selections}\n\n"
-                f"每日到点提交，并发上限 {batch.parallel}。{extra}", parent=window,
+                f"到点{'直接提交' if plans[0].direct_submit else '查空位后提交'}，"
+                f"并发上限 {batch.parallel}。{extra}", parent=window,
             ):
                 return
             if self.busy or due < b.now():
                 messagebox.showinfo("请重新确认", "当前有其他工作，或预定触发时间已过。", parent=window)
                 return
             window.destroy()
-            self.begin("并行定时预约", self.batch_worker, batch, due, live=True, plan=plans[0])
             b.run_state_reset("batch", plans, due, batch.parallel)
+            self.begin("并行定时预约", self.batch_worker, batch, due, live=True, plan=plans[0],
+                       batch=batch)
 
-        # 启动按钮已上移到任务列表上方 startbar，此处绑定回调（start 定义在前文之后）。
         start_btn.configure(command=start)
 
-        # 尺寸兜底：按内容请求尺寸设定窗口大小，并给一个最小高度，
-        # 避免个别环境下 Toplevel 未自动撑高、导致任务行/按钮被截断不可见。
-        try:
-            window.update_idletasks()
-            req_w = max(window.winfo_reqwidth(), 640)
-            req_h = max(window.winfo_reqheight(), 360)
-            window.minsize(560, 320)
-            window.geometry(f"{req_w}x{req_h}")
-        except Exception:
-            pass
+        window.update_idletasks()
+        canvas.configure(width=rows_frame.winfo_reqwidth())
+        window.update_idletasks()
+        req_w = window.winfo_reqwidth()
+        req_h = window.winfo_reqheight()
+        min_h = req_h - canvas.winfo_reqheight() + 70
+        window.minsize(req_w, min_h)
+        window.geometry(f"{req_w}x{max(min_h, min(req_h, window.winfo_screenheight() - 100))}")
 
     def batch_worker(self, batch, due):
         driver = batch.plans[0]
@@ -1158,7 +1212,8 @@ class SimpleGUI:
                 dispatch = None
             for _, portal, job in prepared:
                 try:
-                    job.claim.release()
+                    if job:
+                        job.claim.release()
                 except b.sqlite3.Error:
                     self.report("未能清除本次尚未发送的防重记录，请查看预约记录。")
                 finally:
@@ -1169,16 +1224,35 @@ class SimpleGUI:
         def send(item, gate):
             plan, portal, job = item
             try:
-                state, message = job.run(gate, portal.report)
-                if not gate.fired:
-                    return state
+                target = plan.target(prepared_for)
+                if job:
+                    state, message = job.run(gate, portal.report)
+                    if not gate.fired:
+                        return state
+                else:
+                    gate.ready.wait()
+                    if not gate.fired or self.stop.is_set():
+                        return "skip"
+                    if (b.now() - prepared_for).total_seconds() > b.GRACE:
+                        return "skip"
+                    state, message = b.execute(
+                        portal, self.folder, plan, target, True, self.stop.is_set,
+                        wait=self.stop.wait, report=portal.report,
+                        candidate=b.Selection(plan.room, plan.slot),
+                    )
                 self.report(message)
-                if (state not in b.SETTLED_STATES and plan.cascade
+                if plan.direct_booking and plan.cascade:
+                    state, result_message = b.follow_direct_failure(
+                        portal, self.folder, plan, target, verified_page, self.stop.is_set,
+                        portal.report, (state, message),
+                    )
+                    if result_message != message:
+                        portal.report(f"兜底结束：{result_message}")
+                elif (state not in b.SETTLED_STATES and plan.cascade
                         and len(plan.cascade_groups) > 1 and not self.stop.is_set()):
-                    target = plan.target(job.due)
                     c_state, c_msg, tried = b.run_cascade(
                         portal, self.folder, plan, target, verified_page, self.stop.is_set,
-                        portal.report, due=job.due, limit=b.CASCADE_MAX_TARGETS,
+                        portal.report, due=prepared_for, limit=b.CASCADE_MAX_TARGETS,
                         budget=b.CASCADE_BUDGET_SECONDS,
                     )
                     portal.report(f"兜底结束：{c_state}。{c_msg}")
@@ -1201,8 +1275,10 @@ class SimpleGUI:
                 remaining = (deadline - b.now()).total_seconds()
                 if remaining <= 0:
                     return
-                verified_page = verifier.page(b.now().date(), timeout=min(remaining, b.PAGE_TIMEOUT))
-                self.report_clock_offset(verifier)
+                verified_page = None
+                if any(plan.direct_booking for plan in batch.plans):
+                    verified_page = verifier.page(b.now().date(), timeout=min(remaining, b.PAGE_TIMEOUT))
+                    self.report_clock_offset(verifier)
                 for plan in batch.plans:
                     if self.stop.is_set() or b.now() >= deadline:
                         break
@@ -1210,7 +1286,6 @@ class SimpleGUI:
                         self.vault, verifier.cookies, stop=self.stop, save_session=False,
                         context=verifier.context,
                     )
-                    portal.referer = verifier.referer
                     portal.save_session = False
                     label = plan.describe(plan.target(trigger))
 
@@ -1219,12 +1294,15 @@ class SimpleGUI:
 
                     portal.report = log
                     try:
-                        job, result = b.prepare_direct(portal, self.folder, plan, trigger, verified_page)
+                        job, result = None, None
+                        if plan.direct_booking:
+                            portal.referer = verifier.referer
+                            job, result = b.prepare_direct(portal, self.folder, plan, trigger, verified_page)
                     except Exception:
                         if portal is not verifier:
                             portal.close()
                         raise
-                    if job is None:
+                    if result is not None:
                         log(result[1])
                         if portal is not verifier:
                             portal.close()
@@ -1254,7 +1332,8 @@ class SimpleGUI:
                 ready = batch.run(lambda item: warm(item, final=True), first_wave)
                 for item, connected in zip(first_wave, ready):
                     if not connected:
-                        item[2].claim.release()
+                        if item[2]:
+                            item[2].claim.release()
                         item[1].close()
                         prepared.remove(item)
                 if not prepared or self.stop.is_set():
@@ -1296,7 +1375,7 @@ class SimpleGUI:
                 results = dispatch.fire()
                 valid = [
                     portal for (_, portal, _), state in zip(prepared, results)
-                    if state in ("success", "rejected") and portal.session_updated_at is not None
+                    if state in ("success", "rejected", "blocked") and portal.session_updated_at is not None
                 ]
                 if valid:
                     latest = max(valid, key=lambda portal: portal.session_updated_at)
@@ -1306,7 +1385,7 @@ class SimpleGUI:
                 if "unknown" in results:
                     self.events.put(("auth", "有预约待核实，请查看我的预约"))
                 self.report(f"并行预约结束：学校确认成功 {results.count('success')}/{len(batch.plans)} 条。")
-                if any(state in ("success", "rejected") for state in results):
+                if any(state in ("success", "rejected", "blocked") for state in results):
                     return "authenticated"
             finally:
                 close_prepared()
@@ -1321,14 +1400,22 @@ class SimpleGUI:
             close_prepared()
             self.events.put(("done", None))
 
-    def begin(self, status, target, *args, live=False, plan=None, immediate_day=None):
+    def begin(self, status, target, *args, live=False, plan=None, immediate_day=None, batch=None):
         self.busy, self.running, self.active = True, live, plan
+        self.active_batch = batch
         self.immediate_day = immediate_day
         self.stop.clear()
+        # 每次开始新的运行都清空“本次运行”去重表：取消/超时/失败后重来一定放行，
+        # 只在同一次运行的并发/兜底路径里对完全相同目标去重。
+        b.reset_dedupe()
         for widget, _ in self.inputs:
             widget.configure(state="disabled")
         self.cancel.configure(state="normal")
         self.state.set(status)
+        if batch is not None:
+            for widget in self.single_fields:
+                widget.grid_remove()
+            self.update_preview(b.now())
         if live and plan:
             self.report(f"已启动，每日 {plan.trigger} 按马来西亚时间执行。")
         threading.Thread(target=target, args=args, daemon=True).start()
@@ -1443,7 +1530,7 @@ class SimpleGUI:
             page = None
             try:
                 portal = b.Portal(self.vault, stop=self.stop, report=self.report)
-                prepared = (portal, trigger)
+                prepared = (portal, trigger, None)
                 portal.warm_up(min(timeout, 12))
                 if plan.direct_booking:
                     self.report("正在提前验证会话，准备到点直订。")
@@ -1451,6 +1538,7 @@ class SimpleGUI:
                     if remaining <= 0:
                         return
                     page = portal.page(b.now().date(), timeout=min(remaining, b.PAGE_TIMEOUT))
+                    prepared = (portal, trigger, page)
                     self.report_clock_offset(portal)
                 if self.stop.wait(max(0, (trigger - b.now()).total_seconds()
                                       - b.FINAL_WARMUP_SECONDS)):
@@ -1463,7 +1551,7 @@ class SimpleGUI:
                     self.report("预约查询连接已准备。")
                     return
                 job, direct_result = b.prepare_direct(
-                    portal, self.folder, plan, trigger, page, daily_once=True,
+                    portal, self.folder, plan, trigger, page,
                 )
                 if job is not None:
                     self.run_id = uuid4().hex[:8]
@@ -1509,18 +1597,24 @@ class SimpleGUI:
                     return
                 if submit:
                     source = "立即预约" if immediate_day is not None else "定时预约"
-                    self.report(f"{source}，正在查空位  {plan.describe(day)}")
+                    mode = "不查直订" if plan.direct_booking else "正在查空位"
+                    self.report(f"{source}，{mode}  {plan.describe(day)}")
                 else:
                     self.report(f"只读检查  {plan.describe(day)}")
                 if submit and prepared:
-                    portal, _ = prepared
+                    portal, _, _ = prepared
                     prepared = None
                 else:
                     portal = b.Portal(self.vault, stop=self.stop, report=self.report)
-                state, message = b.execute(
-                    portal, self.folder, plan, day, submit, self.stop.is_set,
-                    wait=self.stop.wait, report=self.report,
-                )
+                if submit and plan.direct_booking:
+                    state, message = b.submit_immediate(
+                        portal, self.folder, plan, day, self.stop.is_set, self.report,
+                    )
+                else:
+                    state, message = b.execute(
+                        portal, self.folder, plan, day, submit, self.stop.is_set,
+                        wait=self.stop.wait, report=self.report,
+                    )
                 return report_result(portal, state, message, submit)
             except b.LoginError:
                 raise
@@ -1545,6 +1639,12 @@ class SimpleGUI:
                 try:
                     if dispatch and plan.target(prepared[1]) == day:
                         (state, message), = dispatch.fire()
+                        if state == "rejected":
+                            self.report(message)
+                            state, message = b.follow_direct_failure(
+                                prepared[0], self.folder, plan, day, prepared[2], self.stop.is_set,
+                                self.report, (state, message),
+                            )
                         return report_result(prepared[0], state, message, True)
                     if direct_result:
                         self.report(direct_result[1])
@@ -1627,9 +1727,15 @@ class SimpleGUI:
         else:
             self.root.destroy()
 
-    def poll(self):
-        current = b.now()
-        self.clock.set(f"UTC+8   {current:%m-%d  %H:%M:%S}")
+    def update_preview(self, current):
+        if self.active_batch is not None:
+            batch = self.active_batch
+            due = batch.plans[0].next_run(current)
+            self.preview.set(
+                f"并行预约   ·   下次触发 {due:%m-%d  %H:%M:%S}（UTC+8）"
+                f"   ·   {len(batch.plans)} 条任务   ·   并发上限 {batch.parallel}"
+            )
+            return
         try:
             plan = self.active or self.plan()
             if self.immediate_day is not None:
@@ -1642,6 +1748,11 @@ class SimpleGUI:
                 )
         except (ValueError, KeyError, b.BookingError):
             self.preview.set("请检查房间、触发时间和预约时段。")
+
+    def poll(self):
+        current = b.now()
+        self.clock.set(f"UTC+8   {current:%m-%d  %H:%M:%S}")
+        self.update_preview(current)
         lines = []
         while not self.events.empty():
             kind, text = self.events.get_nowait()
@@ -1665,6 +1776,11 @@ class SimpleGUI:
                 self.busy = self.running = False
                 self.active = None
                 self.immediate_day = None
+                if self.active_batch is not None:
+                    self.active_batch = None
+                    for widget in self.single_fields:
+                        widget.grid()
+                    self.update_preview(current)
                 self.state.set("未启动")
                 self.cancel.configure(state="disabled")
                 for widget, state in self.inputs:
@@ -1735,7 +1851,39 @@ if __name__ == "__main__":
 
             app.open_batch()
             assert app.batch_window.title() == "并行预约"
+            panel, = app.batch_window.winfo_children()
+            task_list, = panel.grid_slaves(row=2)
+            canvas, = task_list.grid_slaves(column=0)
+            add_task, = (
+                widget for widget in panel.grid_slaves(row=4)[0].winfo_children()
+                if isinstance(widget, ttk.Button)
+            )
+            for _ in range(16):
+                add_task.invoke()
+            root.update_idletasks()
+            first, last = canvas.yview()
+            assert first > 0 and last == 1
+            canvas.yview_moveto(0)
+            assert canvas.yview()[1] < 1
+            startbar, = panel.grid_slaves(row=3)
+            assert int(task_list.grid_info()["row"]) < int(startbar.grid_info()["row"])
+            assert startbar.master is panel
+            app.batch_trigger.set("06:30")
+            assert app.trigger.get() == saved.trigger
+            assert app.batch_trigger.get() == "06:30"
             app.batch_window.destroy()
+
+            planned = b.Plan(trigger="06:30:00")
+            batch = b.DirectBatch((planned,), 1)
+            with patch("threading.Thread"):
+                app.begin("并行定时预约", app.batch_worker, batch, planned.next_run(b.now()),
+                          live=True, plan=planned, batch=batch)
+            assert "并行预约" in app.preview.get() and "06:30:00" in app.preview.get()
+            assert all(not widget.grid_info() for widget in app.single_fields)
+            app.events.put(("done", None))
+            app.poll()
+            assert app.active_batch is None and "计划预览" in app.preview.get()
+            assert all(widget.grid_info() for widget in app.single_fields)
 
             app.renew_at = b.now() - timedelta(seconds=1)
             with patch.object(app, "begin") as start:
